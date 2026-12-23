@@ -101,6 +101,15 @@ class OseaImageEngine {
   /// Brightness variants whose logits are averaged (bench: 1.0, 0.7, 0.5).
   static const List<double> gammaValues = [1.0, 0.7, 0.5];
   static const int maxBoxesPerImage = 6;
+
+  /// Cross-tile / nested duplicate box suppression thresholds.
+  /// A lower-scoring box is dropped when it strongly overlaps an already-kept
+  /// box (IoU >= 0.50), or when it is mostly contained inside a kept box
+  /// (IoS >= 0.75) while still sharing meaningful overlap (IoU >= 0.25) so a
+  /// small foreground bird is not swallowed by a much larger box.
+  static const double duplicateIouThreshold = 0.50;
+  static const double duplicateIosThreshold = 0.75;
+  static const double duplicateIosMinIou = 0.25;
   static const List<double> mean = [0.485, 0.456, 0.406];
   static const List<double> std = [0.229, 0.224, 0.225];
 
@@ -244,6 +253,7 @@ class OseaImageEngine {
     bool paddedFallback = true,
     Set<int>? allowedClasses,
     DetectionCascade cascade = DetectionCascade.full,
+    bool deduplicate = true,
   }) async {
     if (allowedClasses != null) {
       this.allowedClasses = allowedClasses;
@@ -280,7 +290,11 @@ class OseaImageEngine {
         if (detections.isNotEmpty) stage = 'p4_3x3';
       }
     }
-    detections.sort((a, b) => b.score.compareTo(a.score));
+    if (deduplicate) {
+      detections = suppressDuplicateBoxes(detections);
+    } else {
+      detections.sort((a, b) => b.score.compareTo(a.score));
+    }
     final out = <BatchDetection>[];
     if (detections.isNotEmpty) {
       for (final d in detections.take(maxBoxesPerImage)) {
@@ -313,6 +327,67 @@ class OseaImageEngine {
       detections: const [],
       fullFrameHits: classified.hits,
       fullFrameRawHits: classified.rawHits,
+    );
+  }
+
+  /// Greedy duplicate-box suppression sorted by detector score descending.
+  /// Drops a lower-scoring box if it largely overlaps a kept box (high IoU)
+  /// or is mostly contained inside a kept box (high intersection-over-smaller
+  /// with a minimum IoU guard so distinct nearby/smaller birds stay separate).
+  static List<DetBox> suppressDuplicateBoxes(
+    List<DetBox> boxes, {
+    double iouThreshold = duplicateIouThreshold,
+    double iosThreshold = duplicateIosThreshold,
+    double iosMinIou = duplicateIosMinIou,
+  }) {
+    if (boxes.length <= 1) return List<DetBox>.of(boxes);
+    final sorted = List<DetBox>.of(boxes)
+      ..sort((a, b) => b.score.compareTo(a.score));
+    final kept = <DetBox>[];
+    for (final cand in sorted) {
+      var duplicate = false;
+      for (final ref in kept) {
+        final metrics = boxOverlapMetrics(ref, cand);
+        if (metrics.iou >= iouThreshold ||
+            (metrics.ios >= iosThreshold && metrics.iou >= iosMinIou)) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        kept.add(cand);
+      }
+    }
+    return kept;
+  }
+
+  /// Computes IoU and intersection-over-smaller (IoS) for two normalized boxes.
+  static ({double iou, double ios}) boxOverlapMetrics(DetBox a, DetBox b) {
+    final ax1 = a.left.clamp(0.0, 1.0);
+    final ay1 = a.top.clamp(0.0, 1.0);
+    final ax2 = a.right.clamp(0.0, 1.0);
+    final ay2 = a.bottom.clamp(0.0, 1.0);
+    final bx1 = b.left.clamp(0.0, 1.0);
+    final by1 = b.top.clamp(0.0, 1.0);
+    final bx2 = b.right.clamp(0.0, 1.0);
+    final by2 = b.bottom.clamp(0.0, 1.0);
+
+    final ix1 = math.max(ax1, bx1);
+    final iy1 = math.max(ay1, by1);
+    final ix2 = math.min(ax2, bx2);
+    final iy2 = math.min(ay2, by2);
+    final iw = math.max(0.0, ix2 - ix1);
+    final ih = math.max(0.0, iy2 - iy1);
+    final inter = iw * ih;
+    if (inter <= 0.0) return (iou: 0.0, ios: 0.0);
+
+    final areaA = math.max(0.0, ax2 - ax1) * math.max(0.0, ay2 - ay1);
+    final areaB = math.max(0.0, bx2 - bx1) * math.max(0.0, by2 - by1);
+    final union = areaA + areaB - inter;
+    final minArea = math.min(areaA, areaB);
+    return (
+      iou: union > 0.0 ? inter / union : 0.0,
+      ios: minArea > 0.0 ? inter / minArea : 0.0,
     );
   }
 
