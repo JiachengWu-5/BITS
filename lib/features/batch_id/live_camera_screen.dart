@@ -47,10 +47,6 @@ class LiveCameraScreen extends ConsumerStatefulWidget {
 
 class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     with WidgetsBindingObserver {
-  /// Minimum screen width (dp) at which the save button fits beside the
-  /// centred 76 dp record button: 16 margin + ~170 button + 12 gap + 38 half
-  /// record button, doubled.
-  static const double saveBesideMinWidth = 480;
   CameraController? _camera;
   List<CameraDescription> _cameras = const [];
   int _cameraIndex = 0;
@@ -785,12 +781,8 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
             return top3.isEmpty ? '鸟' : top3;
           }).join('\n');
     final fps = _avgMs > 0 ? 1000.0 / _avgMs : 0.0;
-    // On wide screens (landscape) the "保存到批量记录" button sits at the bottom
-    // right, clear of the centred record button. On narrow screens (portrait
-    // phones) it moves centred above the record button, and the zoom
-    // indicator and banners move up with it.
-    final stackAbove =
-        MediaQuery.sizeOf(context).width < saveBesideMinWidth;
+    // The compact "保存到批量记录" button sits to the right of the centred
+    // record button, vertically centred on it, in both portrait and landscape.
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onScaleStart: _onScaleStart,
@@ -843,7 +835,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         Positioned(
           left: 0,
           right: 0,
-          bottom: stackAbove ? 176 : 112,
+          bottom: 112,
           child: Center(
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -876,7 +868,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
           Positioned(
             left: 0,
             right: 0,
-            bottom: stackAbove ? 212 : 150,
+            bottom: 150,
             child: Center(
               child: Container(
                 padding:
@@ -902,47 +894,45 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
             ),
           ),
         // Save to batch records (disabled while saving or recording).
-        if (stackAbove)
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 108,
-            child: Center(
+        // Compact, to the right of the record button and vertically centred
+        // on it (record button: bottom 20, height 76).
+        Positioned(
+          right: 8,
+          bottom: 20,
+          height: 76,
+          child: Center(
+            child: Theme(
+              data: Theme.of(context).copyWith(
+                floatingActionButtonTheme: Theme.of(context)
+                    .floatingActionButtonTheme
+                    .copyWith(
+                      extendedSizeConstraints:
+                          const BoxConstraints.tightFor(height: 40),
+                    ),
+              ),
               child: FloatingActionButton.extended(
                 heroTag: 'live_save_to_batch',
                 onPressed: (_saving || _recording || _recordBusy)
                     ? null
                     : _saveSighting,
+                extendedPadding: const EdgeInsetsDirectional.only(
+                    start: 8, end: 10),
+                extendedIconLabelSpacing: 4,
                 icon: _saving
                     ? const SizedBox(
-                        width: 18,
-                        height: 18,
+                        width: 14,
+                        height: 14,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Icon(Icons.save_alt),
-                label: const Text('保存到批量记录'),
+                    : const Icon(Icons.save_alt, size: 16),
+                // Text style merges with the button's default, so the
+                // theme font (and CJK fallback) is kept.
+                label: const Text('保存到批量记录',
+                    style: TextStyle(fontSize: 12)),
               ),
             ),
-          )
-        else
-          Positioned(
-            right: 16,
-            bottom: 16,
-            child: FloatingActionButton.extended(
-              heroTag: 'live_save_to_batch',
-              onPressed: (_saving || _recording || _recordBusy)
-                  ? null
-                  : _saveSighting,
-              icon: _saving
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save_alt),
-              label: const Text('保存到批量记录'),
-            ),
           ),
+        ),
         // Record / stop button, bottom centre like the phone camera.
         Positioned(
           left: 0,
@@ -1028,7 +1018,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
           Positioned(
             left: 12,
             right: 12,
-            bottom: stackAbove ? 252 : 190,
+            bottom: 190,
             child: Container(
               padding: const EdgeInsets.all(10),
               color: Colors.black54,
