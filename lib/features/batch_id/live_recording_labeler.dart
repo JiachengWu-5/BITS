@@ -32,6 +32,59 @@ class LiveOverlaySample {
 class LiveRecordingLabeler {
   static const MethodChannel channel = MethodChannel('com.birdnet/video_overlay');
 
+  /// Removes consecutive visually identical overlay samples so the exporter
+  /// does not render, write, or decode duplicate transparent PNGs.
+  static List<LiveOverlaySample> deduplicateSamples(
+    List<LiveOverlaySample> samples,
+  ) {
+    if (samples.length <= 1) return List<LiveOverlaySample>.of(samples);
+    final out = <LiveOverlaySample>[samples.first];
+    var prevSig = _sampleSignature(samples.first);
+    for (var i = 1; i < samples.length; i++) {
+      final s = samples[i];
+      final sig = _sampleSignature(s);
+      if (sig != prevSig) {
+        out.add(s);
+        prevSig = sig;
+      }
+    }
+    return out;
+  }
+
+  static String _sampleSignature(LiveOverlaySample sample) {
+    if (sample.detections.isEmpty) {
+      return 'empty';
+    }
+    if (sample.style == DetectionLabelStyle.endfield) {
+      var best = sample.detections.first;
+      for (final d in sample.detections.skip(1)) {
+        if (d.confidence > best.confidence) best = d;
+      }
+      final name = best.bestHit?.displayName ?? '';
+      final pct = (best.confidence * 100).toStringAsFixed(0);
+      return 'e:$name:$pct';
+    }
+    final buf = StringBuffer('r:');
+    for (final d in sample.detections) {
+      final name = d.bestHit?.displayName ?? '';
+      final pct = (d.confidence * 100).toStringAsFixed(0);
+      buf
+        ..write(d.left.toStringAsFixed(3))
+        ..write(',')
+        ..write(d.top.toStringAsFixed(3))
+        ..write(',')
+        ..write(d.right.toStringAsFixed(3))
+        ..write(',')
+        ..write(d.bottom.toStringAsFixed(3))
+        ..write(',')
+        ..write(name)
+        ..write(',')
+        ..write(pct)
+        ..write(';');
+    }
+    return buf.toString();
+  }
+
   /// [previewSize] is the logical size of the preview widget the boxes were
   /// drawn on. Progress is reported from 0 to 1 (overlay rendering is the
   /// first 15 %, encoding the rest).
@@ -54,7 +107,7 @@ class LiveRecordingLabeler {
       final ow = (pw * k).round();
       final oh = (ph * k).round();
       // Empty overlay before the first result, if recording started earlier.
-      final entries = <LiveOverlaySample>[
+      final rawEntries = <LiveOverlaySample>[
         if (samples.isEmpty || samples.first.timeUs > 0)
           LiveOverlaySample(
             timeUs: 0,
@@ -63,8 +116,16 @@ class LiveRecordingLabeler {
           ),
         ...samples,
       ];
+      final entries = deduplicateSamples(rawEntries);
       for (var i = 0; i < entries.length; i++) {
         final e = entries[i];
+        if (e.detections.isEmpty) {
+          // Empty overlay: pass '' so native skips PNG decode & Canvas blit.
+          paths.add('');
+          starts.add(e.timeUs < 0 ? 0 : e.timeUs);
+          onProgress?.call(0.15 * (i + 1) / entries.length);
+          continue;
+        }
         final recorder = ui.PictureRecorder();
         final canvas = ui.Canvas(recorder);
         canvas.scale(ow / pw, oh / ph);
@@ -81,7 +142,7 @@ class LiveRecordingLabeler {
         image.dispose();
         pic.dispose();
         final path = '${dir.path}/ov_${i.toString().padLeft(5, '0')}.png';
-        await File(path).writeAsBytes(png!.buffer.asUint8List(), flush: true);
+        await File(path).writeAsBytes(png!.buffer.asUint8List());
         paths.add(path);
         starts.add(e.timeUs < 0 ? 0 : e.timeUs);
         onProgress?.call(0.15 * (i + 1) / entries.length);

@@ -17,8 +17,10 @@ import '../../shared/widgets/detection_label_style_toggle.dart';
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_record.dart';
-import 'live_recording_labeler.dart';
 import 'batch_store.dart';
+import 'live_detection_scheduler.dart';
+import 'live_frame_preprocessor.dart';
+import 'live_recording_labeler.dart';
 import 'osea_image_engine.dart';
 import 'region_distribution.dart';
 
@@ -51,6 +53,8 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   List<CameraDescription> _cameras = const [];
   int _cameraIndex = 0;
   final OseaImageEngine _engine = OseaImageEngine();
+  final LiveFramePreprocessor _preprocessor = LiveFramePreprocessor();
+  final LiveDetectionScheduler _scheduler = LiveDetectionScheduler();
   final RegionDistribution _regionDb = RegionDistribution();
   String _regionLabel = '地区筛选：关';
   String? _error;
@@ -62,11 +66,13 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   /// Target about 5 fps: start a new frame at most every 200 ms (frames that
   /// arrive while one is being processed are dropped).
   static const Duration minInterval = Duration(milliseconds: 200);
+  /// Adaptive minimum interval managed by [_scheduler] (slows on static empty
+  /// scenes and enforces a short thermal cooldown after heavy frames).
+  Duration _currentMinInterval = minInterval;
+  Uint8List? _prevLumaGrid;
 
-  /// Run the padded / tiled detection stages only after this many consecutive
-  /// frames found no bird with full-image detection.
-  static const int extrasAfterMisses = 3;
-  int _consecutiveMisses = 0;
+  /// Target longest side passed to the SSD detector on live frames.
+  static const int _liveDetectorMaxSide = 320;
   String _lastStage = '-';
   int _lastBoxes = 0;
 
@@ -469,7 +475,9 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       _camera = null;
       _initializing = true;
       _detections = const [];
-      _consecutiveMisses = 0;
+      _scheduler.reset();
+      _prevLumaGrid = null;
+      _currentMinInterval = minInterval;
     });
     if (old != null) {
       try {
@@ -507,7 +515,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   void _onFrame(CameraImage frame) {
     if (_busy || _paused || _saving) return;
     final now = DateTime.now();
-    if (now.difference(_lastStart) < minInterval) return;
+    if (now.difference(_lastStart) < _currentMinInterval) return;
     _busy = true;
     _lastStart = now;
     _processFrame(frame).whenComplete(() => _busy = false);
@@ -516,55 +524,104 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   Future<void> _processFrame(CameraImage frame) async {
     final sw = Stopwatch()..start();
     try {
-      var image = yuv420ToImage(frame);
-      if (image == null) return;
       final rotation = _cameras[_cameraIndex].sensorOrientation;
-      if (rotation % 360 != 0) {
-        image = img.copyRotate(image, angle: rotation);
-      }
-      // Every frame: full-image detection + 3-gamma logit average + soft prior.
-      var result = await _engine.identifyImage(
-        image,
-        maxSide: 1280,
-        classifyFullFrameFallback: false,
-        cascade: DetectionCascade.fullImageOnly,
+      // Single-pass YUV -> upright RGB + detector downscale + luma motion grid
+      // on a persistent background worker isolate.
+      final pre = await _preprocessor.process(
+        frame,
+        rotation: rotation,
+        detMaxSide: _liveDetectorMaxSide,
       );
-      var stage = result.detectionStage;
-      if (!result.detected) {
-        _consecutiveMisses++;
-        if (_consecutiveMisses >= extrasAfterMisses) {
-          // Several frames in a row without a bird: try the padded and tiled
-          // stages (small or edge-filling birds) on this frame.
-          final extra = await _engine.identifyImage(
-            image,
-            maxSide: 1280,
-            classifyFullFrameFallback: false,
-            cascade: DetectionCascade.extrasOnly,
+      if (pre == null || !mounted) return;
+
+      final mad = computeLumaMad(_prevLumaGrid, pre.lumaGrid);
+      _prevLumaGrid = pre.lumaGrid;
+      final motion = mad >= LiveDetectionScheduler.motionThresholdMad;
+
+      // Every frame: fast full-image SSD pass on the downscaled RGB frame.
+      var detResult = await _engine.detectRgb(
+        pre.upright,
+        detectorFrame: pre.det,
+        cascade: DetectionCascade.fullImageOnly,
+        detectorMaxSide: _liveDetectorMaxSide,
+      );
+      var boxes = detResult.boxes;
+      var stage = detResult.stage;
+
+      if (boxes.isEmpty) {
+        // Stagger at most ONE extra stage (padded / 2x2 / 3x3) instead of
+        // running all 14 fallback passes on every empty frame.
+        final extraStage = _scheduler.pickExtraStageAfterFullMiss();
+        if (extraStage != null) {
+          final extra = await _engine.detectRgb(
+            pre.upright,
+            detectorFrame: extraStage == DetectionCascade.paddedOnly
+                ? pre.det
+                : null,
+            cascade: extraStage,
+            detectorMaxSide: _liveDetectorMaxSide,
           );
-          if (extra.detected) {
-            result = extra;
-            stage = extra.detectionStage;
-            // Stay in extras mode while the full-image stage keeps missing,
-            // so a small bird found by tiling does not flicker off again.
+          if (extra.boxes.isNotEmpty) {
+            boxes = extra.boxes;
+            stage = extra.stage;
           } else {
             stage = 'extras_none';
           }
         }
-      } else {
-        _consecutiveMisses = 0;
       }
+
+      _scheduler.recordOutcome(detected: boxes.isNotEmpty, stage: stage);
+
+      final detections = <BatchDetection>[];
+      if (boxes.isNotEmpty) {
+        final limited = boxes.length > OseaImageEngine.maxBoxesPerImage
+            ? boxes.sublist(0, OseaImageEngine.maxBoxesPerImage)
+            : boxes;
+        final part = _scheduler.partitionForClassification(limited);
+        final fresh = <BatchDetection>[];
+        for (final box in part.toClassify) {
+          // Live mode runs single-gamma (1.0) classification without rawHits
+          // for ~3x lower CPU/heat; saving to batch still uses full 3-gamma.
+          final classified = await _engine.classifyBoxRgb(
+            pre.upright,
+            box,
+            gammas: const [1.0],
+            computeRawHits: false,
+          );
+          fresh.add(classified);
+        }
+        _scheduler.updateClassificationCache(
+          reusedDetections: part.reused,
+          freshDetections: fresh,
+        );
+        detections
+          ..addAll(part.reused)
+          ..addAll(fresh)
+          ..sort((a, b) => b.detectorScore.compareTo(a.detectorScore));
+      } else {
+        _scheduler.clearClassificationCache();
+      }
+
       sw.stop();
+      final elapsedMs = sw.elapsedMicroseconds / 1000.0;
+      _currentMinInterval = _scheduler.nextMinInterval(
+        lastFrameMs: elapsedMs,
+        motionDetected: motion,
+      );
       if (!mounted) return;
       setState(() {
-        _detections = result.detections;
-        _analyzedSize = Size(image!.width.toDouble(), image.height.toDouble());
-        _lastMs = sw.elapsedMicroseconds / 1000.0;
+        _detections = detections;
+        _analyzedSize = Size(
+          pre.upright.width.toDouble(),
+          pre.upright.height.toDouble(),
+        );
+        _lastMs = elapsedMs;
         _lastStage = stage;
-        _lastBoxes = result.detections.length;
+        _lastBoxes = detections.length;
         _frames++;
         _avgMs = _avgMs + (_lastMs - _avgMs) / _frames;
       });
-      _logOverlay(result.detections, ref.read(detectionLabelStyleProvider));
+      _logOverlay(detections, ref.read(detectionLabelStyleProvider));
     } catch (e) {
       debugPrint('[LiveCamera] frame failed: $e');
     }
@@ -642,6 +699,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         });
       }
       _engine.allowedClasses = null;
+      _scheduler.clearClassificationCache();
       return;
     }
     double? lat;
@@ -683,6 +741,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     try {
       final classes = await _regionDb.classesAt(lat, lng);
       _engine.allowedClasses = classes;
+      _scheduler.clearClassificationCache();
       if (mounted) {
         setState(() {
           _regionLabel = '地区：' + label + '（' + classes.length.toString() + '种）';
@@ -713,6 +772,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         c.stopImageStream().catchError((_) {}).whenComplete(c.dispose);
       }
     }
+    unawaited(_preprocessor.dispose());
     _engine.dispose();
     _regionDb.close();
     super.dispose();
@@ -1133,12 +1193,25 @@ img.Image? yuv420ToImage(CameraImage frame) {
       final c = yp - 16;
       final d = up - 128;
       final e = vp - 128;
-      var r = (298 * c + 409 * e + 128) >> 8;
-      var g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-      var b = (298 * c + 516 * d + 128) >> 8;
-      r = r.clamp(0, 255);
-      g = g.clamp(0, 255);
-      b = b.clamp(0, 255);
+      final yTerm = 298 * c + 128;
+      var r = (yTerm + 409 * e) >> 8;
+      var g = (yTerm - 100 * d - 208 * e) >> 8;
+      var b = (yTerm + 516 * d) >> 8;
+      if (r < 0) {
+        r = 0;
+      } else if (r > 255) {
+        r = 255;
+      }
+      if (g < 0) {
+        g = 0;
+      } else if (g > 255) {
+        g = 255;
+      }
+      if (b < 0) {
+        b = 0;
+      } else if (b > 255) {
+        b = 255;
+      }
       out.setPixelRgb(x, y, r, g, b);
     }
   }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:image/image.dart' as img;
@@ -10,11 +11,13 @@ import 'package:path_provider/path_provider.dart';
 
 import '../inference/ort_session_options.dart';
 import 'batch_record.dart';
+import 'rgb_image_ops.dart';
 
 /// Detector box, normalized to the upright image.
 typedef DetBox = ({double top, double left, double bottom, double right, double score});
 
-/// Which detection stages [OseaImageEngine.identifyImage] may run.
+/// Which detection stages [OseaImageEngine.identifyImage] /
+/// [OseaImageEngine.detectRgb] may run.
 enum DetectionCascade {
   /// All stages: full image, gray-padded, 2x2 tiles, 3x3 tiles (batch photos).
   full,
@@ -22,8 +25,17 @@ enum DetectionCascade {
   /// Only the full-image stage (live camera, normal frames).
   fullImageOnly,
 
-  /// Only the padded and tiled stages (live camera, after consecutive misses).
+  /// Only the padded and tiled stages (legacy combined extras fallback).
   extrasOnly,
+
+  /// Only the gray-padded stage (stage 2).
+  paddedOnly,
+
+  /// Only the 2x2 tiled stage (stage 3).
+  grid2x2Only,
+
+  /// Only the 3x3 tiled stage (stage 4).
+  grid3x3Only,
 }
 
 class ClassifyCropResult {
@@ -74,6 +86,16 @@ class _OseaSpecies {
   final String sci;
 }
 
+/// Decodes and EXIF-orients image bytes into a packed [RgbBuffer] in a
+/// background isolate.
+RgbBuffer _decodeAndOrientBytes(Uint8List bytes) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) {
+    throw const FormatException('Unsupported image');
+  }
+  return rgbBufferFromImage(img.bakeOrientation(decoded));
+}
+
 class OseaImageEngine {
   OseaImageEngine();
 
@@ -82,6 +104,17 @@ class OseaImageEngine {
   OrtSession? _classify;
   List<_OseaSpecies> _info = const [];
   bool _loaded = false;
+
+  /// Reusable classifier input tensor (`[1, 3, 224, 224]`) to avoid per-crop
+  /// 600 KB allocations on the live camera hot path.
+  final Float32List _clsTensorBuf = Float32List(3 * 224 * 224);
+
+  /// Parsed `bird_info.json` cached across engine instances.
+  static List<_OseaSpecies>? _cachedInfo;
+
+  /// Precomputed per-channel `(gamma(v/255) - mean[c]) / std[c]` LUTs keyed by
+  /// gamma value.
+  static final Map<double, List<Float32List>> _gammaNormLuts = {};
 
   /// Region species (OSEA indices) that receive the soft prior bonus on their
   /// logits before softmax. Species outside the set are never removed.
@@ -112,6 +145,105 @@ class OseaImageEngine {
   static const double duplicateIosMinIou = 0.25;
   static const List<double> mean = [0.485, 0.456, 0.406];
   static const List<double> std = [0.229, 0.224, 0.225];
+  static const int _clsInputSize = 224;
+
+  /// Returns 3 precomputed 256-entry LUTs (`[lutR, lutG, lutB]`) fusing gamma
+  /// correction and ImageNet normalization for [gamma].
+  ///
+  /// Matches the original two-step math:
+  /// `q = (pow(v / 255.0, gamma) * 255.0 + 0.5).clamp(0.0, 255.0).floor()`
+  /// `lut[c][v] = ((q / 255.0) - mean[c]) / std[c]`
+  static List<Float32List> normLutsForGamma(double gamma) {
+    final existing = _gammaNormLuts[gamma];
+    if (existing != null) return existing;
+    final luts = List<Float32List>.generate(3, (_) => Float32List(256));
+    for (var v = 0; v < 256; v++) {
+      final int q;
+      if (gamma == 1.0) {
+        q = v;
+      } else {
+        final x = math.pow(v / 255.0, gamma) * 255.0 + 0.5;
+        q = x.clamp(0.0, 255.0).floor();
+      }
+      final nf = q / 255.0;
+      luts[0][v] = (nf - mean[0]) / std[0];
+      luts[1][v] = (nf - mean[1]) / std[1];
+      luts[2][v] = (nf - mean[2]) / std[2];
+    }
+    _gammaNormLuts[gamma] = luts;
+    return luts;
+  }
+
+  /// Computes the top-[k] softmax probabilities in O(N) time without allocating
+  /// full-size exponent or sort-index lists.
+  ///
+  /// When [priorClasses] is non-empty, [priorBonus] is added to matching logits
+  /// before both ranking and normalization.
+  static List<({int index, double prob})> topKSoftmax(
+    List<double> logits,
+    int k, {
+    Set<int>? priorClasses,
+    double priorBonus = 0.0,
+  }) {
+    final n = logits.length;
+    if (n == 0 || k <= 0) return const [];
+    final limit = k < n ? k : n;
+    final Set<int>? prior =
+        (priorClasses != null && priorClasses.isNotEmpty && priorBonus != 0.0)
+            ? priorClasses
+            : null;
+
+    final topIdx = List<int>.filled(limit, -1);
+    final topVal = List<double>.filled(limit, double.negativeInfinity);
+    var filled = 0;
+    var maxV = double.negativeInfinity;
+
+    for (var i = 0; i < n; i++) {
+      var v = logits[i];
+      if (prior != null && prior.contains(i)) {
+        v += priorBonus;
+      }
+      if (v > maxV) maxV = v;
+
+      if (filled < limit) {
+        var pos = filled;
+        while (pos > 0 && v > topVal[pos - 1]) {
+          topVal[pos] = topVal[pos - 1];
+          topIdx[pos] = topIdx[pos - 1];
+          pos--;
+        }
+        topVal[pos] = v;
+        topIdx[pos] = i;
+        filled++;
+      } else if (v > topVal[limit - 1]) {
+        var pos = limit - 1;
+        while (pos > 0 && v > topVal[pos - 1]) {
+          topVal[pos] = topVal[pos - 1];
+          topIdx[pos] = topIdx[pos - 1];
+          pos--;
+        }
+        topVal[pos] = v;
+        topIdx[pos] = i;
+      }
+    }
+
+    var sumExp = 0.0;
+    for (var i = 0; i < n; i++) {
+      var v = logits[i];
+      if (prior != null && prior.contains(i)) {
+        v += priorBonus;
+      }
+      sumExp += math.exp(v - maxV);
+    }
+
+    return [
+      for (var i = 0; i < filled; i++)
+        (
+          index: topIdx[i],
+          prob: sumExp > 0.0 ? math.exp(topVal[i] - maxV) / sumExp : 0.0,
+        ),
+    ];
+  }
 
   Future<void> load() async {
     if (_loaded) return;
@@ -128,16 +260,23 @@ class OseaImageEngine {
       'assets/models/osea/bird_model.onnx',
       modelDir.path + '/bird_model.onnx',
     );
-    final infoRaw = await rootBundle.loadString('assets/models/osea/bird_info.json');
-    final list = jsonDecode(infoRaw) as List<dynamic>;
-    _info = list.map((e) {
-      final row = e as List<dynamic>;
-      return _OseaSpecies(
-        row[0] as String? ?? '',
-        row[1] as String? ?? '',
-        row[2] as String? ?? '',
-      );
-    }).toList(growable: false);
+    final cached = _cachedInfo;
+    if (cached != null) {
+      _info = cached;
+    } else {
+      final infoRaw = await rootBundle.loadString('assets/models/osea/bird_info.json');
+      final list = jsonDecode(infoRaw) as List<dynamic>;
+      final parsed = list.map((e) {
+        final row = e as List<dynamic>;
+        return _OseaSpecies(
+          row[0] as String? ?? '',
+          row[1] as String? ?? '',
+          row[2] as String? ?? '',
+        );
+      }).toList(growable: false);
+      _cachedInfo = parsed;
+      _info = parsed;
+    }
 
     _detect = await _ort.createSession(
       detPath,
@@ -175,15 +314,14 @@ class OseaImageEngine {
     bool classifyFullFrameFallback = false,
   }) async {
     await load();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) {
-      throw const FormatException('Unsupported image');
-    }
-    return identifyImage(
-      img.bakeOrientation(decoded),
+    final upright = await compute(_decodeAndOrientBytes, bytes);
+    return _identifyRgb(
+      upright,
       maxSide: maxSide,
       classifyFullFrameFallback: classifyFullFrameFallback,
       cascade: DetectionCascade.full,
+      gammas: gammaValues,
+      computeRawHits: true,
     );
   }
 
@@ -193,45 +331,148 @@ class OseaImageEngine {
   /// Longest side of the padded canvas fed to the detector.
   static const int paddedFallbackSide = 640;
 
-  /// Second detection pass on a gray-padded, downscaled copy. Returned boxes
-  /// are mapped back to normalized coordinates of [working] and clamped.
-  Future<List<DetBox>>
-      _detectBirdsPadded(img.Image working) async {
-    final w = working.width;
-    final h = working.height;
-    final px = (w * paddedFallbackBorder).round();
-    final py = (h * paddedFallbackBorder).round();
-    var canvas = img.copyExpandCanvas(
+  /// Second detection pass on a gray-padded, downscaled copy built in a single
+  /// packed-RGB buffer. Returned boxes are mapped back to normalized coordinates
+  /// of [working] and clamped.
+  Future<List<DetBox>> _detectBirdsPaddedRgb(
+    RgbBuffer working, {
+    int maxSide = paddedFallbackSide,
+  }) async {
+    final padded = buildGrayPaddedRgb(
       working,
-      newWidth: w + 2 * px,
-      newHeight: h + 2 * py,
-      position: img.ExpandCanvasPosition.center,
-      backgroundColor: img.ColorRgb8(128, 128, 128),
+      borderFrac: paddedFallbackBorder,
+      maxSide: maxSide,
     );
-    final longest = math.max(canvas.width, canvas.height);
-    if (longest > paddedFallbackSide) {
-      final scale = paddedFallbackSide / longest;
-      canvas = img.copyResize(
-        canvas,
-        width: (canvas.width * scale).round(),
-        height: (canvas.height * scale).round(),
-        interpolation: img.Interpolation.linear,
-      );
-    }
-    final found = await _detectBirds(canvas);
-    final sx = (w + 2 * px) / w;
-    final sy = (h + 2 * py) / h;
+    final found = await _detectBirdsRgb(padded.buffer);
+    final sx = padded.scaleX;
+    final sy = padded.scaleY;
+    final offX = padded.padOffsetX;
+    final offY = padded.padOffsetY;
     double cx(double v) => v.clamp(0.0, 1.0).toDouble();
     return found
         .map((d) => (
-              top: cx(d.top * sy - py / h),
-              left: cx(d.left * sx - px / w),
-              bottom: cx(d.bottom * sy - py / h),
-              right: cx(d.right * sx - px / w),
+              top: cx(d.top * sy - offY),
+              left: cx(d.left * sx - offX),
+              bottom: cx(d.bottom * sy - offY),
+              right: cx(d.right * sx - offX),
               score: d.score,
             ))
         .where((d) => d.right > d.left && d.bottom > d.top)
         .toList();
+  }
+
+  /// Fast detection-only entry point operating directly on packed RGB buffers
+  /// (used by the live camera pipeline).
+  ///
+  /// When [detectorFrame] is provided it is reused for `fullImageOnly` / `full`
+  /// stage 1 instead of downscaling [upright] again.
+  Future<({List<DetBox> boxes, String stage})> detectRgb(
+    RgbBuffer upright, {
+    RgbBuffer? detectorFrame,
+    DetectionCascade cascade = DetectionCascade.fullImageOnly,
+    int? detectorMaxSide = 320,
+    bool paddedFallback = true,
+    bool deduplicate = true,
+  }) async {
+    await load();
+    var detections = <DetBox>[];
+    var stage = 'none';
+
+    final runFull =
+        cascade == DetectionCascade.full || cascade == DetectionCascade.fullImageOnly;
+    if (runFull) {
+      final frame = detectorFrame ?? _downscaleIfNeeded(upright, detectorMaxSide);
+      detections = await _detectBirdsRgb(frame);
+      if (detections.isNotEmpty) stage = 'p1_full';
+    }
+
+    if (detections.isEmpty) {
+      final runPadded = paddedFallback &&
+          (cascade == DetectionCascade.full ||
+              cascade == DetectionCascade.extrasOnly ||
+              cascade == DetectionCascade.paddedOnly);
+      if (runPadded) {
+        final padSide = detectorMaxSide ?? paddedFallbackSide;
+        detections = await _detectBirdsPaddedRgb(
+          detectorFrame ?? _downscaleIfNeeded(upright, padSide),
+          maxSide: math.min(paddedFallbackSide, padSide),
+        );
+        if (detections.isNotEmpty) stage = 'p2_pad';
+      }
+    }
+
+    if (detections.isEmpty) {
+      final run2x2 = cascade == DetectionCascade.full ||
+          cascade == DetectionCascade.extrasOnly ||
+          cascade == DetectionCascade.grid2x2Only;
+      if (run2x2) {
+        detections = await _detectGridRgb(
+          upright,
+          2,
+          0.60,
+          tileDetectScore,
+          tileMaxSide: detectorMaxSide,
+        );
+        if (detections.isNotEmpty) stage = 'p3_2x2';
+      }
+    }
+
+    if (detections.isEmpty) {
+      final run3x3 = cascade == DetectionCascade.full ||
+          cascade == DetectionCascade.extrasOnly ||
+          cascade == DetectionCascade.grid3x3Only;
+      if (run3x3) {
+        detections = await _detectGridRgb(
+          upright,
+          3,
+          0.42,
+          tileDetectScore,
+          tileMaxSide: detectorMaxSide,
+        );
+        if (detections.isNotEmpty) stage = 'p4_3x3';
+      }
+    }
+
+    if (deduplicate) {
+      detections = suppressDuplicateBoxes(detections);
+    } else {
+      detections.sort((a, b) => b.score.compareTo(a.score));
+    }
+
+    return (boxes: detections, stage: stage);
+  }
+
+  /// Classifies a single detected [box] cropped from packed RGB [upright].
+  Future<BatchDetection> classifyBoxRgb(
+    RgbBuffer upright,
+    DetBox box, {
+    List<double> gammas = const [1.0],
+    bool computeRawHits = false,
+  }) async {
+    await load();
+    final rgb224 = cropAndResizeRgb(
+      upright,
+      top: box.top,
+      left: box.left,
+      bottom: box.bottom,
+      right: box.right,
+      dstW: _clsInputSize,
+      dstH: _clsInputSize,
+    );
+    final classified = await _classifyCropRgb224(
+      rgb224,
+      gammas: gammas,
+      computeRawHits: computeRawHits,
+    );
+    return BatchDetection(
+      left: box.left.clamp(0.0, 1.0),
+      top: box.top.clamp(0.0, 1.0),
+      right: box.right.clamp(0.0, 1.0),
+      bottom: box.bottom.clamp(0.0, 1.0),
+      detectorScore: box.score,
+      hits: classified.hits,
+      rawHits: classified.rawHits,
+    );
   }
 
   /// Combined pipeline for an already decoded, upright image (photos or
@@ -244,8 +485,8 @@ class OseaImageEngine {
   ///  4. 3x3 tiles (42%) of the full-resolution upright image @0.35
   /// [cascade] decides which stages may run: [DetectionCascade.full] runs all
   /// (batch photos); [DetectionCascade.fullImageOnly] stops after stage 1;
-  /// [DetectionCascade.extrasOnly] runs stages 2-4 only (live camera, after
-  /// several frames without a bird).
+  /// [DetectionCascade.extrasOnly] runs stages 2-4 only; and the single-stage
+  /// values (`paddedOnly`, `grid2x2Only`, `grid3x3Only`) run one stage each.
   Future<OseaImageResult> identifyImage(
     img.Image upright, {
     int maxSide = 1280,
@@ -254,53 +495,70 @@ class OseaImageEngine {
     Set<int>? allowedClasses,
     DetectionCascade cascade = DetectionCascade.full,
     bool deduplicate = true,
+    List<double> gammas = gammaValues,
+    bool computeRawHits = true,
+    int? detectorMaxSide,
   }) async {
     if (allowedClasses != null) {
       this.allowedClasses = allowedClasses;
     }
     await load();
-    var working = upright;
-    final longest = math.max(working.width, working.height);
-    if (longest > maxSide) {
-      final scale = maxSide / longest;
-      working = img.copyResize(
-        working,
-        width: (working.width * scale).round(),
-        height: (working.height * scale).round(),
-        interpolation: img.Interpolation.linear,
-      );
-    }
+    return _identifyRgb(
+      rgbBufferFromImage(upright),
+      maxSide: maxSide,
+      classifyFullFrameFallback: classifyFullFrameFallback,
+      paddedFallback: paddedFallback,
+      cascade: cascade,
+      deduplicate: deduplicate,
+      gammas: gammas,
+      computeRawHits: computeRawHits,
+      detectorMaxSide: detectorMaxSide,
+    );
+  }
 
-    var detections = <DetBox>[];
-    var stage = 'none';
-    if (cascade != DetectionCascade.extrasOnly) {
-      detections = await _detectBirds(working);
-      if (detections.isNotEmpty) stage = 'p1_full';
-    }
-    final runExtras = cascade != DetectionCascade.fullImageOnly;
-    if (detections.isEmpty && runExtras && paddedFallback) {
-      detections = await _detectBirdsPadded(working);
-      if (detections.isNotEmpty) stage = 'p2_pad';
-      if (detections.isEmpty) {
-        detections = await _detectGrid(upright, 2, 0.60, tileDetectScore);
-        if (detections.isNotEmpty) stage = 'p3_2x2';
-      }
-      if (detections.isEmpty) {
-        detections = await _detectGrid(upright, 3, 0.42, tileDetectScore);
-        if (detections.isNotEmpty) stage = 'p4_3x3';
-      }
-    }
-    if (deduplicate) {
-      detections = suppressDuplicateBoxes(detections);
-    } else {
-      detections.sort((a, b) => b.score.compareTo(a.score));
-    }
+  Future<OseaImageResult> _identifyRgb(
+    RgbBuffer upright, {
+    required int maxSide,
+    required bool classifyFullFrameFallback,
+    bool paddedFallback = true,
+    required DetectionCascade cascade,
+    bool deduplicate = true,
+    required List<double> gammas,
+    required bool computeRawHits,
+    int? detectorMaxSide,
+  }) async {
+    final working = _downscaleIfNeeded(upright, maxSide);
+    final detResult = await detectRgb(
+      upright,
+      detectorFrame: detectorMaxSide == null
+          ? working
+          : _downscaleIfNeeded(working, detectorMaxSide),
+      cascade: cascade,
+      detectorMaxSide: detectorMaxSide,
+      paddedFallback: paddedFallback,
+      deduplicate: deduplicate,
+    );
+    final detections = detResult.boxes;
+    final stage = detResult.stage;
+
     final out = <BatchDetection>[];
     if (detections.isNotEmpty) {
       for (final d in detections.take(maxBoxesPerImage)) {
         // All boxes are normalized; crops come from the 1280 working image.
-        final crop = _cropNormalized(working, d.top, d.left, d.bottom, d.right);
-        final classified = await _classifyCropCombined(crop);
+        final rgb224 = cropAndResizeRgb(
+          working,
+          top: d.top,
+          left: d.left,
+          bottom: d.bottom,
+          right: d.right,
+          dstW: _clsInputSize,
+          dstH: _clsInputSize,
+        );
+        final classified = await _classifyCropRgb224(
+          rgb224,
+          gammas: gammas,
+          computeRawHits: computeRawHits,
+        );
         out.add(BatchDetection(
           left: d.left.clamp(0.0, 1.0),
           top: d.top.clamp(0.0, 1.0),
@@ -321,12 +579,29 @@ class OseaImageEngine {
     if (!classifyFullFrameFallback) {
       return const OseaImageResult(detected: false, detections: []);
     }
-    final classified = await _classifyCropCombined(working);
+    final full224 = resizeRgbBilinear(working, _clsInputSize, _clsInputSize);
+    final classified = await _classifyCropRgb224(
+      full224.bytes,
+      gammas: gammas,
+      computeRawHits: computeRawHits,
+    );
     return OseaImageResult(
       detected: false,
       detections: const [],
       fullFrameHits: classified.hits,
       fullFrameRawHits: classified.rawHits,
+    );
+  }
+
+  static RgbBuffer _downscaleIfNeeded(RgbBuffer src, int? maxSide) {
+    if (maxSide == null || maxSide <= 0) return src;
+    final longest = math.max(src.width, src.height);
+    if (longest <= maxSide) return src;
+    final scale = maxSide / longest;
+    return resizeRgbBilinear(
+      src,
+      math.max(1, (src.width * scale).round()),
+      math.max(1, (src.height * scale).round()),
     );
   }
 
@@ -391,14 +666,15 @@ class OseaImageEngine {
     );
   }
 
-  /// Tiled detection on the full-resolution upright image (bench detect_grid).
+  /// Tiled detection on the full-resolution upright RGB image.
   /// Returned boxes are normalized to the full image.
-  Future<List<DetBox>> _detectGrid(
-    img.Image im,
+  Future<List<DetBox>> _detectGridRgb(
+    RgbBuffer im,
     int gridN,
     double frac,
-    double minScore,
-  ) async {
+    double minScore, {
+    int? tileMaxSide,
+  }) async {
     final w = im.width;
     final h = im.height;
     final tw = (w * frac).truncate();
@@ -406,11 +682,19 @@ class OseaImageEngine {
     if (tw < 1 || th < 1) return <DetBox>[];
     final xs = [for (var i = 0; i < gridN; i++) (i * (w - tw) / (gridN - 1)).round()];
     final ys = [for (var i = 0; i < gridN; i++) (i * (h - th) / (gridN - 1)).round()];
+    final maxSide = tileMaxSide ?? math.max(tw, th);
     final dets = <DetBox>[];
     for (final y0 in ys) {
       for (final x0 in xs) {
-        final tile = img.copyCrop(im, x: x0, y: y0, width: tw, height: th);
-        final found = await _detectBirds(tile, minScore: minScore);
+        final tile = cropTileAndResize(
+          im,
+          x0: x0,
+          y0: y0,
+          tileW: tw,
+          tileH: th,
+          maxSide: maxSide,
+        );
+        final found = await _detectBirdsRgb(tile, minScore: minScore);
         for (final d in found) {
           dets.add((
             top: (y0 + d.top * th) / h,
@@ -426,12 +710,13 @@ class OseaImageEngine {
     return dets;
   }
 
-  Future<List<DetBox>>
-      _detectBirds(img.Image image, {double minScore = minDetectScore}) async {
+  Future<List<DetBox>> _detectBirdsRgb(
+    RgbBuffer image, {
+    double minScore = minDetectScore,
+  }) async {
     final session = _detect!;
-    final rgb = image.getBytes(order: img.ChannelOrder.rgb);
     final input = await OrtValue.fromList(
-      Uint8List.fromList(rgb),
+      image.bytes,
       [1, image.height, image.width, 3],
     );
     Map<String, OrtValue>? outputs;
@@ -448,7 +733,7 @@ class OseaImageEngine {
       final scores = await scoresT.asFlattenedList();
       final countRaw = await countT.asFlattenedList();
       final count = (countRaw.first as num).toInt();
-      final results = <({double top, double left, double bottom, double right, double score})>[];
+      final results = <DetBox>[];
       for (var i = 0; i < count; i++) {
         final cls = (classes[i] as num).toInt();
         final score = (scores[i] as num).toDouble();
@@ -480,104 +765,82 @@ class OseaImageEngine {
     }
   }
 
-  img.Image _cropNormalized(
-    img.Image image,
-    double top,
-    double left,
-    double bottom,
-    double right,
-  ) {
-    final x0 = (image.width * left).floor().clamp(0, image.width - 1);
-    final y0 = (image.height * top).floor().clamp(0, image.height - 1);
-    final x1 = (image.width * right).ceil().clamp(x0 + 1, image.width);
-    final y1 = (image.height * bottom).ceil().clamp(y0 + 1, image.height);
-    return img.copyCrop(image, x: x0, y: y0, width: x1 - x0, height: y1 - y0);
-  }
-
-  /// Combined classification of one crop:
-  ///  - gamma 1.0 / 0.7 / 0.5 on the crop (pixel = (p/255)^gamma), classifier
-  ///    logits of the three averaged;
-  ///  - soft region prior: +[regionPriorBonus] on logits of [allowedClasses];
-  ///  - softmax over all species (nothing removed), top 5 returned, no cutoff.
-  /// [ClassifyCropResult.rawHits] is the same average without the prior.
-  Future<ClassifyCropResult> _classifyCropCombined(img.Image crop) async {
+  /// Classifies a pre-resized `224×224` packed RGB crop:
+  ///  - averages logits across [gammas] using precomputed fused LUTs;
+  ///  - applies soft region prior (+[regionPriorBonus] on [allowedClasses]);
+  ///  - returns top 5 via O(N) [topKSoftmax], skipping `rawHits` when
+  ///    [computeRawHits] is false.
+  Future<ClassifyCropResult> _classifyCropRgb224(
+    Uint8List rgb224, {
+    List<double> gammas = gammaValues,
+    bool computeRawHits = true,
+  }) async {
     final n = _info.length;
-    final avg = List<double>.filled(n, 0.0);
-    for (final g in gammaValues) {
-      final lg = await _logitsFor(g == 1.0 ? crop : _applyGamma(crop, g));
-      for (var i = 0; i < n && i < lg.length; i++) {
-        avg[i] += lg[i] / gammaValues.length;
+    final List<double> avg;
+    if (gammas.length == 1) {
+      final lg = await _logitsForRgb224(rgb224, gammas.first);
+      avg = lg.length >= n ? lg : List<double>.of(lg);
+    } else {
+      final inv = 1.0 / gammas.length;
+      avg = List<double>.filled(n, 0.0);
+      for (final g in gammas) {
+        final lg = await _logitsForRgb224(rgb224, g);
+        final lim = n < lg.length ? n : lg.length;
+        for (var i = 0; i < lim; i++) {
+          avg[i] += lg[i] * inv;
+        }
       }
     }
-    final rawProbs = _softmax(avg);
-    final rawOrder = List<int>.generate(n, (i) => i)
-      ..sort((a, b) => rawProbs[b].compareTo(rawProbs[a]));
 
-    final adj = List<double>.of(avg);
-    final allowed = allowedClasses;
-    if (allowed != null && allowed.isNotEmpty) {
-      for (final i in allowed) {
-        if (i >= 0 && i < n) adj[i] += regionPriorBonus;
-      }
-    }
-    final probs = _softmax(adj);
-    final order = List<int>.generate(n, (i) => i)
-      ..sort((a, b) => probs[b].compareTo(probs[a]));
-
-    BatchSpeciesHit hitFor(int i, List<double> p) {
+    BatchSpeciesHit hitFor(int i, double prob) {
       final sp = _info[i];
       return BatchSpeciesHit(
         scientificName: sp.sci,
         commonNameEn: sp.en,
         commonNameZh: sp.zh,
-        confidence: p[i],
+        confidence: prob,
         modelIndex: i,
       );
     }
 
-    return ClassifyCropResult(
-      hits: [for (final i in order.take(5)) hitFor(i, probs)],
-      rawHits: [for (final i in rawOrder.take(5)) hitFor(i, rawProbs)],
+    final rawHits = computeRawHits
+        ? [
+            for (final w in topKSoftmax(avg, 5)) hitFor(w.index, w.prob),
+          ]
+        : const <BatchSpeciesHit>[];
+
+    final allowed = allowedClasses;
+    final top = topKSoftmax(
+      avg,
+      5,
+      priorClasses: allowed,
+      priorBonus: regionPriorBonus,
     );
+    final hits = [
+      for (final w in top) hitFor(w.index, w.prob),
+    ];
+
+    return ClassifyCropResult(hits: hits, rawHits: rawHits);
   }
 
-  /// Bench gamma_img: clip((p/255)^gamma * 255 + 0.5) as uint8, all channels.
-  img.Image _applyGamma(img.Image src, double gamma) {
-    final lut = Uint8List(256);
-    for (var v = 0; v < 256; v++) {
-      final x = math.pow(v / 255.0, gamma) * 255.0 + 0.5;
-      lut[v] = x.clamp(0.0, 255.0).floor();
-    }
-    final out = img.Image.from(src);
-    for (final p in out) {
-      p.r = lut[p.r.toInt().clamp(0, 255)];
-      p.g = lut[p.g.toInt().clamp(0, 255)];
-      p.b = lut[p.b.toInt().clamp(0, 255)];
-    }
-    return out;
-  }
-
-  /// Classifier logits for [image] (linear resize to 224x224, ImageNet norm).
-  Future<List<double>> _logitsFor(img.Image image) async {
+  /// Classifier logits for a `224×224` packed RGB buffer using fused
+  /// gamma + ImageNet LUTs and a reusable input tensor.
+  Future<List<double>> _logitsForRgb224(Uint8List rgb224, double gamma) async {
     final session = _classify!;
-    final resized = img.copyResize(image,
-        width: 224, height: 224, interpolation: img.Interpolation.linear);
-    final rgba = resized.getBytes(order: img.ChannelOrder.rgba);
-    final tensor = Float32List(3 * 224 * 224);
-    var pi = 0;
-    for (var c = 0; c < 3; c++) {
-      for (var i = c; i < rgba.length; i += 4) {
-        final v = rgba[i].toDouble() / 255.0;
-        tensor[pi++] = ((v - mean[c]) / std[c]).toDouble();
-      }
-    }
-    final input = await OrtValue.fromList(tensor, [1, 3, 224, 224]);
+    final luts = normLutsForGamma(gamma);
+    fillNormalizedNchwTensor(rgb224, luts[0], luts[1], luts[2], _clsTensorBuf);
+    final input = await OrtValue.fromList(
+      _clsTensorBuf,
+      [1, 3, _clsInputSize, _clsInputSize],
+    );
     Map<String, OrtValue>? outputs;
     try {
       final inName = session.inputNames.first;
       outputs = await session.run({inName: input});
       final out = outputs[session.outputNames.first]!;
       final raw = await out.asFlattenedList();
+      if (raw is Float32List) return raw;
+      if (raw is List<double>) return raw;
       return raw.map((e) => (e as num).toDouble()).toList(growable: false);
     } finally {
       await input.dispose();
@@ -587,24 +850,6 @@ class OseaImageEngine {
         }
       }
     }
-  }
-
-  List<double> _softmax(List<double> logits) {
-    var maxV = logits.first;
-    for (final v in logits) {
-      if (v > maxV) maxV = v;
-    }
-    var sum = 0.0;
-    final exps = List<double>.filled(logits.length, 0);
-    for (var i = 0; i < logits.length; i++) {
-      final e = math.exp(logits[i] - maxV);
-      exps[i] = e;
-      sum += e;
-    }
-    for (var i = 0; i < exps.length; i++) {
-      exps[i] = exps[i] / sum;
-    }
-    return exps;
   }
 
   Future<void> dispose() async {

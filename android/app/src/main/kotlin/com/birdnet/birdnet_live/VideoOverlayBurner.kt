@@ -76,7 +76,8 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
         var bitmap: Bitmap? = null
         var w = 0
         var h = 0
-        fun get(width: Int, height: Int): Bitmap {
+        fun get(width: Int, height: Int): Bitmap? {
+            if (path.isEmpty()) return null
             val b = bitmap
             if (b != null && w == width && h == height) return b
             b?.recycle()
@@ -130,6 +131,8 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
+        var argb: Bitmap? = null
+        var rotatedBmp: Bitmap? = null
         var frames = 0
         try {
             decoder = MediaCodec.createDecoderByType(mime)
@@ -156,8 +159,26 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
             var overlayIdx = -1
             var lastProgress = 0.0
             val pixels = IntArray(srcW * srcH)
-            var argb: Bitmap? = null
             val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+            val overlayRect = Rect(0, 0, outW, outH)
+            val rotateMatrix = Matrix().apply {
+                when (rotation) {
+                    90 -> {
+                        postRotate(90f)
+                        postTranslate(srcH.toFloat(), 0f)
+                    }
+                    180 -> {
+                        postRotate(180f)
+                        postTranslate(srcW.toFloat(), srcH.toFloat())
+                    }
+                    270 -> {
+                        postRotate(270f)
+                        postTranslate(0f, srcW.toFloat())
+                    }
+                }
+            }
+            var argbCanvas: Canvas? = null
+            var rotatedCanvas: Canvas? = null
             var guard = 0L
 
             while (!encodeDone) {
@@ -186,34 +207,39 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
                         if (info.size > 0) {
                             val img = decoder.getOutputImage(outIdx)
                                 ?: throw IllegalStateException("decoder did not return a YUV image")
-                            if (argb == null) argb = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
+                            if (argb == null) {
+                                argb = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
+                                if (rotation == 0) argbCanvas = Canvas(argb!!)
+                            }
                             imageToBitmap(img, srcW, srcH, pixels, argb!!)
                             img.close()
-                            var frame: Bitmap = argb!!
+                            val drawn: Bitmap
+                            val drawnCanvas: Canvas
                             if (rotation != 0) {
-                                val m = Matrix()
-                                m.postRotate(rotation.toFloat())
-                                frame = Bitmap.createBitmap(argb, 0, 0, srcW, srcH, m, true)
+                                if (rotatedBmp == null) {
+                                    rotatedBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                    rotatedCanvas = Canvas(rotatedBmp!!)
+                                }
+                                rotatedCanvas!!.drawBitmap(argb!!, rotateMatrix, paint)
+                                drawn = rotatedBmp!!
+                                drawnCanvas = rotatedCanvas!!
+                            } else {
+                                drawn = argb!!
+                                drawnCanvas = argbCanvas!!
                             }
                             // Overlay active at this presentation time.
                             val pts = info.presentationTimeUs
-                            while (overlayIdx + 1 < overlays.size && startsUs[overlayIdx + 1] <= pts + 1000) overlayIdx++
-                            var drawn = frame
-                            var drawnOwned = frame !== argb
-                            if (overlayIdx >= 0) {
-                                if (!drawnOwned) {
-                                    drawn = frame.copy(Bitmap.Config.ARGB_8888, true)
-                                    drawnOwned = true
-                                } else if (!drawn.isMutable) {
-                                    val c = drawn.copy(Bitmap.Config.ARGB_8888, true)
-                                    drawn.recycle()
-                                    drawn = c
-                                }
-                                val ov = overlays[overlayIdx].get(outW, outH)
-                                Canvas(drawn).drawBitmap(ov, null, Rect(0, 0, outW, outH), paint)
+                            while (overlayIdx + 1 < overlays.size && startsUs[overlayIdx + 1] <= pts + 1000) {
+                                if (overlayIdx >= 0) overlays[overlayIdx].release()
+                                overlayIdx++
                             }
-                            queueEncoderBitmap(encoder, drawn, outW, outH, pts, pixels)
-                            if (drawnOwned) drawn.recycle()
+                            if (overlayIdx >= 0) {
+                                val ov = overlays[overlayIdx].get(outW, outH)
+                                if (ov != null) {
+                                    drawnCanvas.drawBitmap(ov, null, overlayRect, paint)
+                                }
+                            }
+                            queueEncoderBitmap(encoder, drawn, outW, outH, pts)
                             frames++
                             if (durationUs > 0) {
                                 val p = (pts.toDouble() / durationUs).coerceIn(0.0, 1.0) * 0.98
@@ -237,6 +263,8 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
             try { encoder?.stop() } catch (_: Throwable) {}
             try { encoder?.release() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
+            argb?.recycle()
+            rotatedBmp?.recycle()
             extractor.release()
             overlays.forEach { it.release() }
         }
@@ -294,8 +322,23 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
     }
 
     private var encPixels = IntArray(0)
+    private var yInArr = ByteArray(0)
+    private var uInArr = ByteArray(0)
+    private var vInArr = ByteArray(0)
+    private var yOutArr = ByteArray(0)
+    private var uOutArr = ByteArray(0)
+    private var vOutArr = ByteArray(0)
 
-    private fun queueEncoderBitmap(encoder: MediaCodec, bmp: Bitmap, w: Int, h: Int, pts: Long, scratch: IntArray) {
+    private fun readPlaneBytes(buffer: ByteBuffer, dst: ByteArray): ByteArray {
+        val dup = buffer.duplicate()
+        dup.rewind()
+        val len = dup.remaining()
+        val out = if (dst.size < len) ByteArray(len) else dst
+        dup.get(out, 0, len)
+        return out
+    }
+
+    private fun queueEncoderBitmap(encoder: MediaCodec, bmp: Bitmap, w: Int, h: Int, pts: Long) {
         while (true) {
             val idx = encoder.dequeueInputBuffer(TIMEOUT_US)
             if (idx >= 0) {
@@ -320,31 +363,44 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
     /** YUV_420_888 (decoder output) -> ARGB bitmap, BT.601 limited range. */
     private fun imageToBitmap(img: Image, w: Int, h: Int, pixels: IntArray, out: Bitmap) {
         val crop = img.cropRect
+        val cropTop = crop.top
+        val cropLeft = crop.left
+        val maxY = crop.bottom - 1
+        val maxX = crop.right - 1
         val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
         val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
+        val yCap = yB.capacity(); val uCap = uB.capacity(); val vCap = vB.capacity()
+        yInArr = readPlaneBytes(yB, yInArr)
+        uInArr = readPlaneBytes(uB, uInArr)
+        vInArr = readPlaneBytes(vB, vInArr)
+        val yArr = yInArr; val uArr = uInArr; val vArr = vInArr
         val yRow = yP.rowStride; val yPix = yP.pixelStride
         val uRow = uP.rowStride; val uPix = uP.pixelStride
         val vRow = vP.rowStride; val vPix = vP.pixelStride
-        val yCap = yB.capacity(); val uCap = uB.capacity(); val vCap = vB.capacity()
+        val clampCoords = cropTop != 0 || cropLeft != 0 || crop.bottom < h || crop.right < w
         var o = 0
         for (j in 0 until h) {
-            val sy = (j + crop.top).coerceAtMost(crop.bottom - 1)
+            val sy = if (clampCoords) (j + cropTop).coerceAtMost(maxY) else j
             val cy = sy shr 1
+            val yRowOff = sy * yRow
+            val uRowOff = cy * uRow
+            val vRowOff = cy * vRow
             for (i in 0 until w) {
-                val sx = (i + crop.left).coerceAtMost(crop.right - 1)
+                val sx = if (clampCoords) (i + cropLeft).coerceAtMost(maxX) else i
                 val cx = sx shr 1
-                val yi = sy * yRow + sx * yPix
-                val ui = cy * uRow + cx * uPix
-                val vi = cy * vRow + cx * vPix
-                val y = if (yi < yCap) yB.get(yi).toInt() and 0xff else 16
-                val u = if (ui < uCap) uB.get(ui).toInt() and 0xff else 128
-                val v = if (vi < vCap) vB.get(vi).toInt() and 0xff else 128
+                val yi = yRowOff + sx * yPix
+                val ui = uRowOff + cx * uPix
+                val vi = vRowOff + cx * vPix
+                val y = if (yi < yCap) yArr[yi].toInt() and 0xff else 16
+                val u = if (ui < uCap) uArr[ui].toInt() and 0xff else 128
+                val v = if (vi < vCap) vArr[vi].toInt() and 0xff else 128
                 val c = y - 16
                 val d = u - 128
                 val e = v - 128
-                var r = (298 * c + 409 * e + 128) shr 8
-                var g = (298 * c - 100 * d - 208 * e + 128) shr 8
-                var b = (298 * c + 516 * d + 128) shr 8
+                val yTerm = 298 * c + 128
+                var r = (yTerm + 409 * e) shr 8
+                var g = (yTerm - 100 * d - 208 * e) shr 8
+                var b = (yTerm + 516 * d) shr 8
                 if (r < 0) r = 0 else if (r > 255) r = 255
                 if (g < 0) g = 0 else if (g > 255) g = 255
                 if (b < 0) b = 0 else if (b > 255) b = 255
@@ -358,28 +414,87 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
     private fun bitmapPixelsToImage(px: IntArray, w: Int, h: Int, img: Image) {
         val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
         val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
-        for (j in 0 until h) {
-            val yRow = j * yP.rowStride
-            val base = j * w
-            for (i in 0 until w) {
-                val p = px[base + i]
-                val r = (p shr 16) and 0xff; val g = (p shr 8) and 0xff; val b = p and 0xff
-                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yB.put(yRow + i * yP.pixelStride, y.toByte())
+        val yRowStride = yP.rowStride
+        val yPixStride = yP.pixelStride
+        if (yPixStride == 1) {
+            val yLen = if (h > 0 && w > 0) (h - 1) * yRowStride + w else 0
+            if (yOutArr.size < yLen) yOutArr = ByteArray(yLen)
+            val yArr = yOutArr
+            for (j in 0 until h) {
+                val yRow = j * yRowStride
+                val base = j * w
+                for (i in 0 until w) {
+                    val p = px[base + i]
+                    val r = (p shr 16) and 0xff; val g = (p shr 8) and 0xff; val b = p and 0xff
+                    yArr[yRow + i] = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte()
+                }
+            }
+            val dupY = yB.duplicate()
+            dupY.clear()
+            dupY.put(yArr, 0, yLen.coerceAtMost(dupY.remaining()))
+        } else {
+            for (j in 0 until h) {
+                val yRow = j * yRowStride
+                val base = j * w
+                for (i in 0 until w) {
+                    val p = px[base + i]
+                    val r = (p shr 16) and 0xff; val g = (p shr 8) and 0xff; val b = p and 0xff
+                    val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
+                    yB.put(yRow + i * yPixStride, y.toByte())
+                }
             }
         }
-        for (j in 0 until h / 2) {
-            for (i in 0 until w / 2) {
-                var rs = 0; var gs = 0; var bs = 0
-                for (dj in 0..1) for (di in 0..1) {
-                    val p = px[(2 * j + dj) * w + 2 * i + di]
-                    rs += (p shr 16) and 0xff; gs += (p shr 8) and 0xff; bs += p and 0xff
+
+        val hw = w / 2
+        val hh = h / 2
+        val uRowStride = uP.rowStride
+        val uPixStride = uP.pixelStride
+        val vRowStride = vP.rowStride
+        val vPixStride = vP.pixelStride
+        if (uPixStride == 1 && vPixStride == 1) {
+            val uLen = if (hh > 0 && hw > 0) (hh - 1) * uRowStride + hw else 0
+            val vLen = if (hh > 0 && hw > 0) (hh - 1) * vRowStride + hw else 0
+            if (uOutArr.size < uLen) uOutArr = ByteArray(uLen)
+            if (vOutArr.size < vLen) vOutArr = ByteArray(vLen)
+            val uArr = uOutArr; val vArr = vOutArr
+            for (j in 0 until hh) {
+                val r0Base = (2 * j) * w
+                val r1Base = r0Base + w
+                val uRow = j * uRowStride
+                val vRow = j * vRowStride
+                for (i in 0 until hw) {
+                    val col = 2 * i
+                    val p00 = px[r0Base + col]; val p01 = px[r0Base + col + 1]
+                    val p10 = px[r1Base + col]; val p11 = px[r1Base + col + 1]
+                    val r = (((p00 shr 16) and 0xff) + ((p01 shr 16) and 0xff) + ((p10 shr 16) and 0xff) + ((p11 shr 16) and 0xff)) shr 2
+                    val g = (((p00 shr 8) and 0xff) + ((p01 shr 8) and 0xff) + ((p10 shr 8) and 0xff) + ((p11 shr 8) and 0xff)) shr 2
+                    val b = ((p00 and 0xff) + (p01 and 0xff) + (p10 and 0xff) + (p11 and 0xff)) shr 2
+                    uArr[uRow + i] = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte()
+                    vArr[vRow + i] = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte()
                 }
-                val r = rs / 4; val g = gs / 4; val b = bs / 4
-                val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                uB.put(j * uP.rowStride + i * uP.pixelStride, u.toByte())
-                vB.put(j * vP.rowStride + i * vP.pixelStride, v.toByte())
+            }
+            val dupU = uB.duplicate(); dupU.clear(); dupU.put(uArr, 0, uLen.coerceAtMost(dupU.remaining()))
+            val dupV = vB.duplicate(); dupV.clear(); dupV.put(vArr, 0, vLen.coerceAtMost(dupV.remaining()))
+        } else {
+            // Semi-planar NV12/NV21: uB and vB share underlying memory, so write
+            // each element directly at its exact stride offset.
+            for (j in 0 until hh) {
+                val r0Base = (2 * j) * w
+                val r1Base = r0Base + w
+                val uRow = j * uRowStride
+                val vRow = j * vRowStride
+                for (i in 0 until hw) {
+                    val col = 2 * i
+                    val p00 = px[r0Base + col]; val p01 = px[r0Base + col + 1]
+                    val p10 = px[r1Base + col]; val p11 = px[r1Base + col + 1]
+                    val r = (((p00 shr 16) and 0xff) + ((p01 shr 16) and 0xff) + ((p10 shr 16) and 0xff) + ((p11 shr 16) and 0xff)) shr 2
+                    val g = (((p00 shr 8) and 0xff) + ((p01 shr 8) and 0xff) + ((p10 shr 8) and 0xff) + ((p11 shr 8) and 0xff)) shr 2
+                    val b = ((p00 and 0xff) + (p01 and 0xff) + (p10 and 0xff) + (p11 and 0xff)) shr 2
+                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
+                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                    uB.put(uRow + i * uPixStride, u.toByte())
+                    vB.put(vRow + i * vPixStride, v.toByte())
+                }
             }
         }
     }

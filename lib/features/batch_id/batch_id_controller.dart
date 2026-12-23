@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -26,8 +27,31 @@ import 'shared_region.dart';
 
 enum BatchIdPhase { idle, loading, running, done, error }
 
+Map<String, String> _parseZhNamesCsv(String raw) {
+  final lines = const LineSplitter().convert(raw);
+  if (lines.isEmpty) return {};
+  final header = BatchIdController._parseCsvLine(lines.first);
+  final sciIdx = header.indexOf('scientific_name');
+  final zhIdx = header.indexOf('common_name_zh-CN');
+  if (sciIdx < 0 || zhIdx < 0) return {};
+  final map = <String, String>{};
+  final minLen = math.max(sciIdx, zhIdx);
+  for (final line in lines.skip(1)) {
+    if (line.isEmpty) continue;
+    final cols = BatchIdController._parseCsvLine(line);
+    if (cols.length <= minLen) continue;
+    final sci = cols[sciIdx];
+    final zh = cols[zhIdx];
+    if (sci.isNotEmpty && zh.isNotEmpty) map[sci] = zh;
+  }
+  return map;
+}
+
 class BatchIdController extends ChangeNotifier {
   BatchIdController();
+
+  static Map<String, String>? _cachedZhBySci;
+  static const int _audioBatchSize = 8;
 
   BatchStore? store;
   BatchIdPhase phase = BatchIdPhase.idle;
@@ -98,25 +122,14 @@ class BatchIdController extends ChangeNotifier {
   }
 
   Future<Map<String, String>> _loadZhNames() async {
+    final cached = _cachedZhBySci;
+    if (cached != null) return cached;
     final raw = await rootBundle.loadString(
       AppConstants.modelAssetsDir + '/taxonomy.csv',
     );
-    final lines = const LineSplitter().convert(raw);
-    if (lines.isEmpty) return {};
-    final header = _parseCsvLine(lines.first);
-    final sciIdx = header.indexOf('scientific_name');
-    final zhIdx = header.indexOf('common_name_zh-CN');
-    if (sciIdx < 0 || zhIdx < 0) return {};
-    final map = <String, String>{};
-    for (final line in lines.skip(1)) {
-      if (line.isEmpty) continue;
-      final cols = _parseCsvLine(line);
-      if (cols.length <= math.max(sciIdx, zhIdx)) continue;
-      final sci = cols[sciIdx];
-      final zh = cols[zhIdx];
-      if (sci.isNotEmpty && zh.isNotEmpty) map[sci] = zh;
-    }
-    return map;
+    final parsed = await compute(_parseZhNamesCsv, raw);
+    _cachedZhBySci = parsed;
+    return parsed;
   }
 
   static List<String> _parseCsvLine(String line) {
@@ -326,26 +339,35 @@ class BatchIdController extends ChangeNotifier {
     final hop = targetRate;
     final best = <int, double>{};
     final end = math.max(0, decoded.totalSamples - windowSamples);
+    final pendingWindows = <Float32List>[];
     var start = 0;
     var windows = 0;
     while (true) {
-      final window = decoded.readFloat32(start, windowSamples);
-      final out = await model.predict(window, windowSamples: windowSamples);
-      final dets = PostProcessor.process(
-        scores: out.predictions,
-        labels: _labels,
-        sensitivity: 1.0,
-        threshold: threshold,
-        topK: topK,
-      );
-      for (final d in dets) {
-        final idx = d.species.index;
-        final prev = best[idx];
-        if (prev == null || d.confidence > prev) {
-          best[idx] = d.confidence;
+      pendingWindows.add(decoded.readFloat32(start, windowSamples));
+      windows++;
+      if (pendingWindows.length >= _audioBatchSize || start >= end || windows >= 40) {
+        final outputs = await model.predictBatch(
+          pendingWindows,
+          windowSamples: windowSamples,
+        );
+        pendingWindows.clear();
+        for (final out in outputs) {
+          final dets = PostProcessor.process(
+            scores: out.predictions,
+            labels: _labels,
+            sensitivity: 1.0,
+            threshold: threshold,
+            topK: topK,
+          );
+          for (final d in dets) {
+            final idx = d.species.index;
+            final prev = best[idx];
+            if (prev == null || d.confidence > prev) {
+              best[idx] = d.confidence;
+            }
+          }
         }
       }
-      windows++;
       if (start >= end || windows >= 40) break;
       start += hop;
       if (start > end) start = end;

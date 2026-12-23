@@ -182,30 +182,7 @@ class RegionSoundPrior {
         final csv = await rootBundle.loadString(
           AppConstants.modelAssetsDir + '/taxonomy.csv',
         );
-        final groups = <String, Set<String>>{};
-        final lines = const LineSplitter().convert(csv);
-        if (lines.isNotEmpty) {
-          final header = _splitCsv(lines.first);
-          final sciIdx = header.indexOf('scientific_name');
-          final aliasIdx = header.indexOf('scientific_name_aliases');
-          for (final line in lines.skip(1)) {
-            final f = _splitCsv(line);
-            if (sciIdx < 0 || sciIdx >= f.length) continue;
-            final sci = f[sciIdx].trim();
-            if (sci.isEmpty) continue;
-            final group = <String>{sci};
-            if (aliasIdx >= 0 && aliasIdx < f.length) {
-              for (final a in f[aliasIdx].split('|')) {
-                if (a.trim().isNotEmpty) group.add(a.trim());
-              }
-            }
-            if (group.length < 2) continue;
-            for (final n in group) {
-              groups.putIfAbsent(n, () => <String>{}).addAll(group);
-            }
-          }
-        }
-        _aliasGroups = groups;
+        _aliasGroups = await compute(_parseAliasGroupsCsv, csv);
       }
       final out = <String>{...base};
       for (final n in base) {
@@ -217,6 +194,33 @@ class RegionSoundPrior {
       debugPrint('[RegionSoundPrior] alias expansion failed: ' + e.toString());
       return base;
     }
+  }
+
+  static Map<String, Set<String>> _parseAliasGroupsCsv(String csv) {
+    final groups = <String, Set<String>>{};
+    final lines = const LineSplitter().convert(csv);
+    if (lines.isNotEmpty) {
+      final header = _splitCsv(lines.first);
+      final sciIdx = header.indexOf('scientific_name');
+      final aliasIdx = header.indexOf('scientific_name_aliases');
+      for (final line in lines.skip(1)) {
+        final f = _splitCsv(line);
+        if (sciIdx < 0 || sciIdx >= f.length) continue;
+        final sci = f[sciIdx].trim();
+        if (sci.isEmpty) continue;
+        final group = <String>{sci};
+        if (aliasIdx >= 0 && aliasIdx < f.length) {
+          for (final a in f[aliasIdx].split('|')) {
+            if (a.trim().isNotEmpty) group.add(a.trim());
+          }
+        }
+        if (group.length < 2) continue;
+        for (final n in group) {
+          groups.putIfAbsent(n, () => <String>{}).addAll(group);
+        }
+      }
+    }
+    return groups;
   }
 
   static List<String> _splitCsv(String line) {

@@ -1,0 +1,157 @@
+import 'dart:typed_data';
+
+import 'package:birdnet_live/features/batch_id/batch_record.dart';
+import 'package:birdnet_live/features/batch_id/live_detection_scheduler.dart';
+import 'package:birdnet_live/features/batch_id/osea_image_engine.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+BatchDetection _det(
+  double l,
+  double t,
+  double r,
+  double b, {
+  double detScore = 0.9,
+  double clsConf = 0.85,
+  String zh = '白头鹎',
+}) {
+  return BatchDetection(
+    left: l,
+    top: t,
+    right: r,
+    bottom: b,
+    detectorScore: detScore,
+    hits: [
+      BatchSpeciesHit(
+        scientificName: 'Pycnonotus sinensis',
+        commonNameEn: 'Light-vented Bulbul',
+        commonNameZh: zh,
+        confidence: clsConf,
+      ),
+    ],
+  );
+}
+
+void main() {
+  group('computeLumaMad', () {
+    test('returns 255 when previous grid is null or mismatched', () {
+      final curr = Uint8List.fromList([10, 20, 30]);
+      expect(computeLumaMad(null, curr), 255.0);
+      expect(computeLumaMad(Uint8List(2), curr), 255.0);
+    });
+
+    test('computes exact mean absolute difference', () {
+      final prev = Uint8List.fromList([10, 20, 30, 40]);
+      final curr = Uint8List.fromList([14, 18, 36, 40]);
+      expect(computeLumaMad(prev, curr), closeTo((4 + 2 + 6 + 0) / 4.0, 1e-6));
+    });
+  });
+
+  group('LiveDetectionScheduler', () {
+    test('staggers single extra stages instead of running all at once', () {
+      final s = LiveDetectionScheduler();
+      final picked = <DetectionCascade?>[];
+      for (var i = 0; i < 10; i++) {
+        picked.add(s.pickExtraStageAfterFullMiss());
+        s.recordOutcome(detected: false, stage: 'none');
+      }
+      expect(picked[0], isNull);
+      expect(picked[1], isNull);
+      expect(picked[2], DetectionCascade.paddedOnly); // miss 3
+      expect(picked[3], isNull);
+      expect(picked[4], isNull);
+      expect(picked[5], DetectionCascade.grid2x2Only); // miss 6
+      expect(picked[6], isNull);
+      expect(picked[7], isNull);
+      expect(picked[8], isNull);
+      expect(picked[9], DetectionCascade.grid3x3Only); // miss 10
+    });
+
+    test('keeps winning fallback stage sticky and clears after 2 misses', () {
+      final s = LiveDetectionScheduler();
+      s.recordOutcome(detected: true, stage: 'p3_2x2');
+      expect(s.stickyStage, DetectionCascade.grid2x2Only);
+      expect(s.pickExtraStageAfterFullMiss(), DetectionCascade.grid2x2Only);
+
+      s.recordOutcome(detected: false, stage: 'extras_none');
+      expect(s.stickyStage, DetectionCascade.grid2x2Only);
+
+      s.recordOutcome(detected: false, stage: 'extras_none');
+      expect(s.stickyStage, isNull);
+    });
+
+    test('backs off on static empty scenes and wakes up on motion', () {
+      final s = LiveDetectionScheduler();
+      for (var i = 0; i < LiveDetectionScheduler.idleAfterMisses; i++) {
+        s.recordOutcome(detected: false, stage: 'none');
+      }
+      expect(
+        s.nextMinInterval(lastFrameMs: 100, motionDetected: false),
+        const Duration(milliseconds: LiveDetectionScheduler.idleIntervalMs),
+      );
+      expect(
+        s.nextMinInterval(lastFrameMs: 100, motionDetected: true),
+        const Duration(milliseconds: LiveDetectionScheduler.baseIntervalMs),
+      );
+      // Heavy frame applies thermal duty-cycle cooldown.
+      expect(
+        s.nextMinInterval(lastFrameMs: 1000, motionDetected: true),
+        const Duration(milliseconds: 350),
+      );
+    });
+
+    test('reuses stationary high-confidence classifications up to maxReuseFrames', () {
+      final s = LiveDetectionScheduler();
+      final initial = _det(0.20, 0.20, 0.60, 0.60, clsConf: 0.85);
+      s.updateClassificationCache(
+        reusedDetections: const [],
+        freshDetections: [initial],
+      );
+
+      // Slightly shifted box (high IoU > 0.80) reuses hits 3 times, then refreshes.
+      for (var step = 0; step < LiveDetectionScheduler.maxReuseFrames; step++) {
+        final shifted = (
+          left: 0.205,
+          top: 0.205,
+          right: 0.605,
+          bottom: 0.605,
+          score: 0.92,
+        );
+        final p = s.partitionForClassification([shifted]);
+        expect(p.reused, hasLength(1));
+        expect(p.toClassify, isEmpty);
+        expect(p.reused.first.left, closeTo(0.205, 1e-6));
+        s.updateClassificationCache(
+          reusedDetections: p.reused,
+          freshDetections: const [],
+        );
+      }
+
+      // 4th frame must re-classify.
+      final p4 = s.partitionForClassification([
+        (left: 0.205, top: 0.205, right: 0.605, bottom: 0.605, score: 0.92),
+      ]);
+      expect(p4.reused, isEmpty);
+      expect(p4.toClassify, hasLength(1));
+    });
+
+    test('does not reuse low-confidence or moved boxes', () {
+      final s = LiveDetectionScheduler();
+      s.updateClassificationCache(
+        reusedDetections: const [],
+        freshDetections: [
+          _det(0.10, 0.10, 0.40, 0.40, clsConf: 0.40),
+          _det(0.50, 0.50, 0.80, 0.80, clsConf: 0.90),
+        ],
+      );
+
+      final p = s.partitionForClassification([
+        // Matches low-confidence box -> must re-classify.
+        (left: 0.10, top: 0.10, right: 0.40, bottom: 0.40, score: 0.9),
+        // Moved far away from high-confidence box -> must re-classify.
+        (left: 0.65, top: 0.65, right: 0.95, bottom: 0.95, score: 0.9),
+      ]);
+      expect(p.reused, isEmpty);
+      expect(p.toClassify, hasLength(2));
+    });
+  });
+}
