@@ -115,6 +115,10 @@ class MainActivity: FlutterActivity() {
         gpsChannel?.dispose()
         gpsChannel = GpsChannel(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
+        // Burns detection boxes and labels into live-camera recordings
+        // ("带框和标签" recording choice).
+        VideoOverlayBurner(flutterEngine.dartExecutor.binaryMessenger)
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_DESCRIPTION_CHANNEL).setMethodCallHandler { call, result ->
             if (call.method == "getInfo") {
                 result.success(mapOf(

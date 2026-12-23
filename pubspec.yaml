@@ -1,7 +1,7 @@
 name: birdnet_live
 description: "Real-time bird species identification using on-device ONNX inference"
 publish_to: 'none'
-version: 1.4.0+233
+version: 1.4.0+444
 
 environment:
   sdk: ^3.13.0

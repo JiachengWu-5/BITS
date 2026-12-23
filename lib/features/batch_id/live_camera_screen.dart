@@ -17,6 +17,7 @@ import '../../shared/widgets/detection_label_style_toggle.dart';
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_record.dart';
+import 'live_recording_labeler.dart';
 import 'batch_store.dart';
 import 'osea_image_engine.dart';
 import 'region_distribution.dart';
@@ -95,12 +96,53 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   DateTime? _recordStartedAt;
   Timer? _recordTicker;
 
+  /// Recording choice: false = raw camera video (default, previous
+  /// behaviour), true = burn the boxes and labels shown on the preview into
+  /// the saved video. Remembered between sessions.
+  static const String _kRecordLabeledKey = 'live_record_with_labels';
+  bool _recordLabeled = false;
+  /// Choice locked in when the current recording started.
+  bool _recordingLabeled = false;
+  final List<LiveOverlaySample> _overlayLog = [];
+  final Stopwatch _recordClock = Stopwatch();
+  final GlobalKey _previewKey = GlobalKey();
+  Size _previewLogicalSize = Size.zero;
+  bool _labeling = false;
+  double _labelProgress = 0;
+
   @override
   void initState() {
     super.initState();
     _initRegion();
     WidgetsBinding.instance.addObserver(this);
+    _loadRecordChoice();
     _setup();
+  }
+
+  Future<void> _loadRecordChoice() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getBool(_kRecordLabeledKey) ?? false;
+      if (mounted) setState(() => _recordLabeled = v);
+    } catch (_) {}
+  }
+
+  Future<void> _setRecordChoice(bool labeled) async {
+    if (_recording || _recordBusy || _labeling) return;
+    setState(() => _recordLabeled = labeled);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kRecordLabeledKey, labeled);
+    } catch (_) {}
+  }
+
+  void _logOverlay(List<BatchDetection> detections, DetectionLabelStyle style) {
+    if (!_recording || !_recordingLabeled) return;
+    _overlayLog.add(LiveOverlaySample(
+      timeUs: _recordClock.elapsedMicroseconds,
+      detections: List<BatchDetection>.of(detections),
+      style: style,
+    ));
   }
 
   Future<void> _setup() async {
@@ -244,6 +286,18 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         return;
       }
       _recordStartedAt = DateTime.now();
+      _recordingLabeled = _recordLabeled;
+      _overlayLog.clear();
+      _recordClock
+        ..reset()
+        ..start();
+      if (_recordingLabeled) {
+        _overlayLog.add(LiveOverlaySample(
+          timeUs: 0,
+          detections: List<BatchDetection>.of(_detections),
+          style: ref.read(detectionLabelStyleProvider),
+        ));
+      }
       _recordTicker?.cancel();
       _recordTicker = Timer.periodic(const Duration(seconds: 1), (_) {
         if (mounted) setState(() {});
@@ -262,11 +316,21 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     _recordBusy = true;
     _recordTicker?.cancel();
     _recordTicker = null;
+    _recordClock.stop();
+    final wantLabeled = _recordingLabeled;
+    final samples = List<LiveOverlaySample>.of(_overlayLog);
+    final ro = _previewKey.currentContext?.findRenderObject();
+    if (ro is RenderBox && ro.hasSize) _previewLogicalSize = ro.size;
+    final previewSize = _previewLogicalSize;
+    String? rawDest;
+    String? rawName;
     try {
       final file = await c.stopVideoRecording();
       final dir = await _recordingsDir();
       final name = _recordingName(_recordStartedAt ?? DateTime.now());
       final dest = '${dir.path}/$name';
+      rawDest = dest;
+      rawName = name;
       try {
         await File(file.path).rename(dest);
       } catch (_) {
@@ -274,10 +338,6 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         try {
           await File(file.path).delete();
         } catch (_) {}
-      }
-      if (mounted && showResult) {
-        setState(() =>
-            _savedMessage = '录制已保存：$name\n可点右上角“录制的视频”查看或分享');
       }
     } catch (e) {
       if (mounted && showResult) setState(() => _savedMessage = '停止录制失败：$e');
@@ -294,6 +354,62 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       }
       _recordBusy = false;
       if (mounted) setState(() {});
+    }
+    final dest = rawDest;
+    final name = rawName;
+    if (dest == null || name == null) return;
+    if (!wantLabeled) {
+      if (mounted && showResult) {
+        setState(() =>
+            _savedMessage = '录制已保存（不带框）：$name\n可点右上角“录制的视频”查看或分享');
+      }
+      return;
+    }
+    // Labeled choice: burn the logged overlays into the recording.
+    if (mounted) {
+      setState(() {
+        _labeling = true;
+        _labelProgress = 0;
+        _recordBusy = true;
+        _savedMessage = null;
+      });
+    }
+    final labeledName = name.replaceFirst(RegExp(r'\.mp4$'), '_labeled.mp4');
+    final labeledPath = '${File(dest).parent.path}/$labeledName';
+    try {
+      await LiveRecordingLabeler.burn(
+        inputPath: dest,
+        outputPath: labeledPath,
+        samples: samples,
+        previewSize: previewSize,
+        onProgress: (p) {
+          if (mounted) setState(() => _labelProgress = p.clamp(0.0, 1.0));
+        },
+      );
+      try {
+        await File(dest).delete();
+      } catch (_) {}
+      if (mounted && showResult) {
+        setState(() => _savedMessage =
+            '录制已保存（带框和标签）：$labeledName\n可点右上角“录制的视频”查看或分享');
+      }
+    } catch (e) {
+      debugPrint('[LiveCamera] labeling failed: $e');
+      try {
+        await File(labeledPath).delete();
+      } catch (_) {}
+      if (mounted && showResult) {
+        setState(() => _savedMessage =
+            '写入框和标签失败，已保存不带框的原视频：$name\n$e');
+      }
+    } finally {
+      _overlayLog.clear();
+      if (mounted) {
+        setState(() {
+          _labeling = false;
+          _recordBusy = false;
+        });
+      }
     }
   }
 
@@ -334,6 +450,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
                       leading: const Icon(Icons.movie_outlined),
                       title: Text(f.uri.pathSegments.last),
                       subtitle: Text(
+                          '${f.uri.pathSegments.last.endsWith('_labeled.mp4') ? '带框和标签' : '不带框'} · '
                           '${(f.lengthSync() / 1024 / 1024).toStringAsFixed(1)} MB'),
                       trailing: IconButton(
                         tooltip: '分享',
@@ -451,6 +568,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         _frames++;
         _avgMs = _avgMs + (_lastMs - _avgMs) / _frames;
       });
+      _logOverlay(result.detections, ref.read(detectionLabelStyleProvider));
     } catch (e) {
       debugPrint('[LiveCamera] frame failed: $e');
     }
@@ -606,6 +724,9 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<DetectionLabelStyle>(detectionLabelStyleProvider, (prev, next) {
+      if (prev != next) _logOverlay(_detections, next);
+    });
     final c = _camera;
     return Scaffold(
       backgroundColor: Colors.black,
@@ -685,6 +806,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
               children: [
                 CameraPreview(c),
                 CustomPaint(
+                  key: _previewKey,
                   painter: DetectionBoxPainter(
                     detections: _detections,
                     threshold: 0.0,
@@ -770,7 +892,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
                         color: Colors.white, size: 16),
                     const SizedBox(width: 6),
                     Text(
-                      '录制中 ${_recordElapsed()}  再按方块按钮停止',
+                      '录制中 ${_recordElapsed()}${_recordingLabeled ? ' · 带框和标签' : ''}  再按方块按钮停止',
                       style: const TextStyle(
                           color: Colors.white, fontWeight: FontWeight.bold),
                     ),
@@ -864,6 +986,44 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
             ),
           ),
         ),
+        // Recording choice, bottom left, level with the record button.
+        Positioned(
+          left: 8,
+          bottom: 30,
+          child: _RecordChoiceSelector(
+            labeled: _recording ? _recordingLabeled : _recordLabeled,
+            enabled: !_recording && !_recordBusy && !_labeling,
+            onChanged: _setRecordChoice,
+          ),
+        ),
+        if (_labeling)
+          Positioned.fill(
+            child: ColoredBox(
+              color: Colors.black54,
+              child: Center(
+                child: Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 32),
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: Colors.black87,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('正在把框和标签写入视频…',
+                          style: TextStyle(color: Colors.white, fontSize: 16)),
+                      const SizedBox(height: 14),
+                      LinearProgressIndicator(value: _labelProgress),
+                      const SizedBox(height: 8),
+                      Text('${(_labelProgress * 100).toStringAsFixed(0)}%',
+                          style: const TextStyle(color: Colors.white)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         if (_savedMessage != null)
           Positioned(
             left: 12,
@@ -993,4 +1153,73 @@ img.Image? yuv420ToImage(CameraImage frame) {
     }
   }
   return out;
+}
+
+/// Small two-option selector for what a recording saves: the raw camera
+/// video (不带框) or the video with the boxes and labels burned in
+/// (带框和标签). One recording saves one file of the chosen kind.
+class _RecordChoiceSelector extends StatelessWidget {
+  const _RecordChoiceSelector({
+    required this.labeled,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final bool labeled;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+
+  Widget _option(String text, bool value) {
+    final selected = labeled == value;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '录制 $text',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? () => onChanged(value) : null,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? Colors.white : Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Text(
+            text,
+            style: TextStyle(
+              color: selected
+                  ? Colors.black
+                  : Colors.white.withValues(alpha: enabled ? 0.9 : 0.6),
+              fontSize: 13,
+              fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.7,
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: Colors.black54,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white38),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _option('不带框', false),
+            const SizedBox(height: 2),
+            _option('带框和标签', true),
+          ],
+        ),
+      ),
+    );
+  }
 }
