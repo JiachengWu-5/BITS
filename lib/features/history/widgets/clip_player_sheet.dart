@@ -13,6 +13,7 @@
 // invoked from any screen that has a [DetectionRecord] with an audio clip.
 // =============================================================================
 
+import '../../../shared/widgets/species_thumbnail_image.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -529,10 +530,10 @@ class _ClipPlayerSheetState extends ConsumerState<_ClipPlayerSheet> {
                       border: Border.all(color: scoreColor, width: 2),
                     ),
                     child: ClipOval(
-                      child: Image.asset(
-                        imagePath,
+                      child: SpeciesThumbnailImage(
+                        assetImagePath: imagePath,
                         fit: BoxFit.cover,
-                        errorBuilder: (a, b, c) => Container(
+                        fallbackBuilder: (_) => Container(
                           color: scoreColor.withAlpha(60),
                           child: Icon(AppIcons.brokenImage, color: scoreColor),
                         ),

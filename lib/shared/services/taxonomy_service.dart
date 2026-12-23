@@ -131,6 +131,10 @@ class TaxonomyService {
   /// Sound classes and species only earlier models detected are not counted.
   int get speciesCount => _modelSpecies.length;
 
+  /// All taxonomy entries loaded from `assets/models/taxonomy.csv`.
+  List<TaxonomySpecies> get allSpecies =>
+      _csvIndex.values.toList(growable: false);
+
   /// Number of non-animal sound classes the current audio model can detect.
   int get soundClassCount => _csvIndex.values
       .where((species) => species.inModel && species.isSoundClass)

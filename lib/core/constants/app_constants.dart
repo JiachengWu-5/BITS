@@ -6,7 +6,7 @@ library;
 /// App-wide string constants.
 abstract final class AppConstants {
   /// Application display name.
-  static const String appName = 'BirdNET Live';
+  static const String appName = 'BITS';
 
   /// GitHub repository URL.
   static const String githubUrl =

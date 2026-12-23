@@ -16,6 +16,7 @@
 // ```
 // =============================================================================
 
+import '../../../shared/widgets/species_thumbnail_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:birdnet_live/l10n/app_localizations.dart';
@@ -169,14 +170,10 @@ class _SpeciesInfoSheetState extends ConsumerState<_SpeciesInfoSheet> {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Image.asset(
-                      _detail?.assetImagePath ??
-                          'assets/images/dummy_species.png',
+                    SpeciesThumbnailImage(
+                      assetImagePath: _detail?.assetImagePath,
                       fit: BoxFit.contain,
-                      errorBuilder: (a, b, c) => Image.asset(
-                        'assets/images/dummy_species.png',
-                        fit: BoxFit.contain,
-                      ),
+                      filterQuality: FilterQuality.medium,
                     ),
                     if (ref
                         .watch(detectedSpeciesSetProvider)

@@ -1,0 +1,636 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'batch_detail_screen.dart';
+import 'batch_id_controller.dart';
+import 'batch_record.dart';
+import 'batch_store.dart';
+import 'live_camera_screen.dart';
+import 'region_distribution.dart';
+import 'region_setting_dialog.dart';
+import 'shared_region.dart';
+
+/// Default confidence threshold. On the user's 25 sample photos, with the app's
+/// own preprocessing, confident bird crops scored >= 0.58 while detected but
+/// doubtful crops scored <= 0.37, so 0.50 sits in the gap.
+const double kDefaultBatchThreshold = 0.5;
+const String _thresholdKey = 'batch_id_confidence_threshold';
+
+class BatchIdScreen extends StatefulWidget {
+  const BatchIdScreen({super.key});
+
+  @override
+  State<BatchIdScreen> createState() => _BatchIdScreenState();
+}
+
+class _BatchIdScreenState extends State<BatchIdScreen>
+    with SingleTickerProviderStateMixin {
+  late final BatchIdController _controller;
+  late final TabController _tabs;
+  double _threshold = kDefaultBatchThreshold;
+  RegionFilterMode _regionMode = RegionFilterMode.off;
+  String _regionPresetId = 'hongkong';
+  double? _manualLat;
+  double? _manualLng;
+  static const _regionModeKey = 'batch_id_region_mode';
+  static const _regionPresetKey = 'batch_id_region_preset';
+  static const _regionLatKey = 'batch_id_region_lat';
+  static const _regionLngKey = 'batch_id_region_lng';
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = BatchIdController();
+    _tabs = TabController(length: 5, vsync: this);
+    _controller.addListener(_onChanged);
+    _controller.ensureStore();
+    _loadThreshold();
+    _loadRegion();
+  }
+
+  Future<void> _loadThreshold() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getDouble(_thresholdKey);
+      if (v != null && mounted) {
+        setState(() => _threshold = v.clamp(0.0, 1.0).toDouble());
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveThreshold(double v) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_thresholdKey, v);
+    } catch (_) {}
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onChanged);
+    _controller.dispose();
+    _tabs.dispose();
+    super.dispose();
+  }
+
+
+  Future<void> _loadRegion() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final mode = prefs.getString(_regionModeKey);
+      final preset = prefs.getString(_regionPresetKey);
+      final lat = prefs.getDouble(_regionLatKey);
+      final lng = prefs.getDouble(_regionLngKey);
+      if (!mounted) return;
+      setState(() {
+        if (mode != null) {
+          _regionMode = RegionFilterMode.values.firstWhere(
+            (e) => e.name == mode,
+            orElse: () => RegionFilterMode.off,
+          );
+        }
+        if (preset != null) _regionPresetId = preset;
+        _manualLat = lat;
+        _manualLng = lng;
+      });
+      _applyRegionToController();
+    } catch (_) {}
+  }
+
+  Future<void> _saveRegion() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_regionModeKey, _regionMode.name);
+      await prefs.setString(_regionPresetKey, _regionPresetId);
+      if (_manualLat != null) await prefs.setDouble(_regionLatKey, _manualLat!);
+      if (_manualLng != null) await prefs.setDouble(_regionLngKey, _manualLng!);
+    } catch (_) {}
+  }
+
+  void _applyRegionToController() {
+    _controller.regionMode = _regionMode;
+    _controller.regionPresetId = _regionPresetId;
+    _controller.manualRegionLat = _manualLat;
+    _controller.manualRegionLng = _manualLng;
+  }
+
+  String get _regionLabel {
+    switch (_regionMode) {
+      case RegionFilterMode.off:
+        return '地区筛选：关';
+      case RegionFilterMode.preset:
+        final p = kRegionPresets.firstWhere(
+          (e) => e.id == _regionPresetId,
+          orElse: () => kRegionPresets.first,
+        );
+        return '地区：' + p.labelZh;
+      case RegionFilterMode.manual:
+        if (_manualLat == null || _manualLng == null) return '地区：手动（未设坐标）';
+        return '地区：手动 ' + _manualLat!.toStringAsFixed(2) + ', ' + _manualLng!.toStringAsFixed(2);
+      case RegionFilterMode.followSettings:
+        return '地区：跟随设置';
+    }
+  }
+
+  Future<void> _editRegion() async {
+    // Reload first so a change made in Settings is shown here.
+    await _loadRegion();
+    if (!mounted) return;
+    final chosen = await showRegionSettingDialog(
+      context,
+      RegionSetting(
+        mode: _regionMode,
+        presetId: _regionPresetId,
+        manualLat: _manualLat,
+        manualLng: _manualLng,
+      ),
+    );
+    if (chosen != null && mounted) {
+      setState(() {
+        _regionMode = chosen.mode;
+        _regionPresetId = chosen.presetId;
+        _manualLat = chosen.manualLat;
+        _manualLng = chosen.manualLng;
+      });
+      _applyRegionToController();
+      await _saveRegion();
+    }
+  }
+
+  Future<void> _editThreshold() async {
+    var v = _threshold;
+    final result = await showDialog<double>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('置信度门槛'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('仅用于录音：低于 ${(v * 100).toStringAsFixed(0)}% 的结果归入“未识别”。照片不设置信度门槛。',
+                ),
+              Slider(
+                value: v,
+                min: 0.05,
+                max: 0.95,
+                divisions: 18,
+                label: '${(v * 100).toStringAsFixed(0)}%',
+                onChanged: (nv) => setLocal(() => v = nv),
+              ),
+              TextButton(
+                onPressed: () => setLocal(() => v = kDefaultBatchThreshold),
+                child: const Text('恢复默认 50%'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, v),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (result != null) {
+      setState(() => _threshold = result);
+      await _saveThreshold(result);
+    }
+  }
+
+  Future<void> _openLiveCamera() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => LiveCameraScreen(
+          threshold: _threshold,
+          regionMode: _regionMode,
+          regionPresetId: _regionPresetId,
+          manualLat: _manualLat,
+          manualLng: _manualLng,
+        ),
+      ),
+    );
+    // The live screen writes to the same store file; reload it.
+    _controller.store = null;
+    await _controller.ensureStore();
+  }
+
+  Future<void> _pickAndAnalyze() async {
+    final result = await FilePicker.pickFiles(
+      allowMultiple: true,
+      type: FileType.custom,
+      allowedExtensions: const [
+        'jpg',
+        'jpeg',
+        'png',
+        'webp',
+        'wav',
+        'flac',
+        'mp3',
+        'm4a',
+        'ogg',
+      ],
+    );
+    if (result == null || result.files.isEmpty) return;
+    final paths = result.files
+        .map((f) => f.path)
+        .whereType<String>()
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (paths.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('无法读取所选文件路径')),
+      );
+      return;
+    }
+    _applyRegionToController();
+    await _controller.analyzePaths(paths);
+  }
+
+  Future<void> _exportCsv() async {
+    final store = _controller.store;
+    if (store == null || store.records.isEmpty) return;
+    store.threshold = _threshold;
+    final file = await store.exportCsvFile();
+    await SharePlus.instance.share(
+      ShareParams(
+        files: [XFile(file.path)],
+        subject: '鸟类批量识别导出',
+        text: 'Batch bird ID CSV export',
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = _controller.store;
+    final busy = _controller.phase == BatchIdPhase.loading ||
+        _controller.phase == BatchIdPhase.running;
+    final unidentifiedCount = store?.unidentified(_threshold).length ?? 0;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('批量识别 · ' + _regionLabel),
+        bottom: TabBar(
+          controller: _tabs,
+          isScrollable: true,
+          tabs: [
+            const Tab(text: '结果'),
+            const Tab(text: '按物种'),
+            const Tab(text: '按日期'),
+            const Tab(text: '名录'),
+            Tab(text: '未识别（$unidentifiedCount）'),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: _regionLabel,
+            onPressed: busy ? null : _editRegion,
+            icon: Icon(
+              _regionMode == RegionFilterMode.off
+                  ? Icons.public
+                  : Icons.travel_explore,
+            ),
+          ),
+          IconButton(
+            tooltip: '录音置信度门槛',
+            onPressed: _editThreshold,
+            icon: const Icon(Icons.tune),
+          ),
+          IconButton(
+            tooltip: '导出 CSV',
+            onPressed: store == null || store.records.isEmpty ? null : _exportCsv,
+            icon: const Icon(Icons.ios_share),
+          ),
+          IconButton(
+            tooltip: '清空记录',
+            onPressed: store == null || store.records.isEmpty || busy
+                ? null
+                : () async {
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('清空批量记录？'),
+                        content: const Text('只清除本机批量识别存档，不影响录音会话。'),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('取消'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('清空'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (ok == true) {
+                      await store.clear();
+                      setState(() {});
+                    }
+                  },
+            icon: const Icon(Icons.delete_outline),
+          ),
+        ],
+      ),
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          FloatingActionButton.extended(
+            heroTag: 'live_camera',
+            onPressed: busy ? null : _openLiveCamera,
+            icon: const Icon(Icons.camera_alt_outlined),
+            label: const Text('实时取景'),
+          ),
+          const SizedBox(height: 10),
+          FloatingActionButton.extended(
+            heroTag: 'batch_pick',
+            onPressed: busy ? null : _pickAndAnalyze,
+            icon: busy
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.library_add),
+            label: Text(busy ? '识别中…' : '选择照片/录音'),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          if (busy || _controller.phase == BatchIdPhase.error)
+            _ProgressBanner(controller: _controller),
+          Expanded(
+            child: TabBarView(
+              controller: _tabs,
+              children: [
+                _RecordsList(
+                  records: store?.records.reversed.toList() ?? const [],
+                  threshold: _threshold,
+                  emptyHint: '点右下角选择多张照片和多段录音，或打开实时取景。\n照片走 OSEA 图像模型，录音走 BirdNET。',
+                ),
+                _GroupedList(
+                  groups: _speciesGroups(store),
+                  threshold: _threshold,
+                  emptyHint: '暂无按物种分组的结果',
+                ),
+                _GroupedList(
+                  groups: _dateGroups(store),
+                  threshold: _threshold,
+                  emptyHint: '暂无按日期分组的结果（依赖 EXIF 拍摄时间）',
+                ),
+                _LifeListView(
+                  entries: store?.lifeList(threshold: _threshold) ?? const [],
+                ),
+                _RecordsList(
+                  records:
+                      store?.unidentified(_threshold).reversed.toList() ?? const [],
+                  threshold: _threshold,
+                  emptyHint: '没有未识别的记录',
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Map<String, List<BatchRecord>> _speciesGroups(BatchStore? store) {
+    if (store == null) return {};
+    final raw = store.groupBySpecies(threshold: _threshold);
+    final mapped = <String, List<BatchRecord>>{};
+    for (final e in raw.entries) {
+      BatchSpeciesHit? top;
+      for (final r in e.value) {
+        for (final h in r.speciesForGrouping(_threshold)) {
+          if (h.scientificName == e.key) {
+            top = h;
+            break;
+          }
+        }
+        if (top != null) break;
+      }
+      final label = top == null
+          ? e.key
+          : (top.commonNameZh.isNotEmpty ? top.commonNameZh : top.commonNameEn) +
+              ' · ' +
+              e.key;
+      mapped[label] = e.value;
+    }
+    return mapped;
+  }
+
+  Map<String, List<BatchRecord>> _dateGroups(BatchStore? store) {
+    if (store == null) return {};
+    return store.groupByDate();
+  }
+}
+
+class _ProgressBanner extends StatelessWidget {
+  const _ProgressBanner({required this.controller});
+  final BatchIdController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    if (controller.phase == BatchIdPhase.error) {
+      return MaterialBanner(
+        content: Text(controller.errorMessage ?? '批量识别失败'),
+        actions: [
+          TextButton(
+            onPressed: () => ScaffoldMessenger.of(context).clearMaterialBanners(),
+            child: const Text('关闭'),
+          ),
+        ],
+      );
+    }
+    final total = controller.total == 0 ? 1 : controller.total;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            controller.phase == BatchIdPhase.loading
+                ? '正在加载模型…'
+                : '正在识别 ${controller.processed}/$total  ${controller.currentName ?? ''}',
+          ),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: controller.phase == BatchIdPhase.loading
+                ? null
+                : controller.processed / total,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RecordsList extends StatelessWidget {
+  const _RecordsList({
+    required this.records,
+    required this.emptyHint,
+    required this.threshold,
+  });
+  final List<BatchRecord> records;
+  final String emptyHint;
+  final double threshold;
+
+  @override
+  Widget build(BuildContext context) {
+    if (records.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(emptyHint, textAlign: TextAlign.center),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 150),
+      itemCount: records.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, i) =>
+          RecordTile(record: records[i], threshold: threshold),
+    );
+  }
+}
+
+class _GroupedList extends StatelessWidget {
+  const _GroupedList({
+    required this.groups,
+    required this.emptyHint,
+    required this.threshold,
+  });
+  final Map<String, List<BatchRecord>> groups;
+  final String emptyHint;
+  final double threshold;
+
+  @override
+  Widget build(BuildContext context) {
+    if (groups.isEmpty) {
+      return Center(child: Text(emptyHint));
+    }
+    final keys = groups.keys.toList();
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 150),
+      itemCount: keys.length,
+      itemBuilder: (context, i) {
+        final key = keys[i];
+        final items = groups[key]!;
+        return Card(
+          child: ExpansionTile(
+            title: Text('$key（${items.length}）'),
+            children: items
+                .map((r) => RecordTile(record: r, threshold: threshold))
+                .toList(),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _LifeListView extends StatelessWidget {
+  const _LifeListView({required this.entries});
+  final List<LifeListEntry> entries;
+
+  @override
+  Widget build(BuildContext context) {
+    if (entries.isEmpty) {
+      return const Center(child: Text('名录为空'));
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 150),
+      itemCount: entries.length,
+      separatorBuilder: (_, __) => const Divider(height: 1),
+      itemBuilder: (context, i) {
+        final e = entries[i];
+        return ListTile(
+          title: Text(e.displayName),
+          subtitle: Text(
+            '${e.scientificName}\n首次 ${e.firstSeen} · 最近 ${e.lastSeen}',
+          ),
+          isThreeLine: true,
+          trailing: Text('${e.count}×\n${(e.bestConfidence * 100).toStringAsFixed(0)}%'),
+        );
+      },
+    );
+  }
+}
+
+/// One record row. Below-threshold or undetected records are titled 未识别;
+/// the model's guess is only shown as a low-confidence candidate.
+class RecordTile extends StatelessWidget {
+  const RecordTile({super.key, required this.record, required this.threshold});
+  final BatchRecord record;
+  final double threshold;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final reason = record.unidentifiedReason(threshold);
+    final top = record.displayHit(threshold);
+    final kindIcon = record.kind == BatchMediaKind.photo
+        ? Icons.photo_outlined
+        : Icons.audiotrack_outlined;
+    final species = record.speciesForGrouping(threshold);
+    final title = reason != null
+        ? '未识别（${reason.labelZh}）'
+        : species.length > 1
+            ? species.map((h) => h.displayName).join('、')
+            : (top?.displayName ?? '无结果');
+    return Card(
+      child: ListTile(
+        leading: Icon(kindIcon,
+            color: reason != null ? theme.colorScheme.outline : null),
+        title: Text(title),
+        subtitle: Text(
+          [
+            record.sourceName,
+            if (reason != null && top != null)
+              '低置信度候选：${top.displayName} ${(top.confidence * 100).toStringAsFixed(1)}%',
+            if (reason == null && top != null) top.scientificName,
+            if (reason == null && top != null)
+              '置信度 ${(top.confidence * 100).toStringAsFixed(1)}%',
+            if (record.kind == BatchMediaKind.photo &&
+                record.detections.length > 1)
+              '检测到 ${record.detections.length} 只鸟',
+            if (record.captureTime != null) '拍摄 ${record.captureTime}',
+            if (record.latitude != null && record.longitude != null)
+              'GPS ${record.latitude!.toStringAsFixed(5)}, ${record.longitude!.toStringAsFixed(5)}',
+            if (record.error != null) record.error!,
+          ].join('\n'),
+        ),
+        isThreeLine: true,
+        onTap: () => Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) =>
+                BatchDetailScreen(record: record, threshold: threshold),
+          ),
+        ),
+        trailing: top == null
+            ? null
+            : Text(
+                reason != null
+                    ? '未识别'
+                    : '${(top.confidence * 100).toStringAsFixed(0)}%',
+                style: theme.textTheme.titleMedium,
+              ),
+      ),
+    );
+  }
+}

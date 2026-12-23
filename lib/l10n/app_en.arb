@@ -1,6 +1,6 @@
 {
   "@@locale": "en",
-  "appTitle": "BirdNET Live",
+  "appTitle": "BITS",
   "@appTitle": {
     "description": "The application title"
   },
@@ -28,7 +28,7 @@
   "@about": {
     "description": "About screen title"
   },
-  "onboardingWelcomeTitle": "Welcome to BirdNET Live",
+  "onboardingWelcomeTitle": "Welcome to BITS",
   "@onboardingWelcomeTitle": {
     "description": "Onboarding welcome screen title"
   },
@@ -478,6 +478,8 @@
     "description": "Subtitle shown on the main menu screen"
   },
   "liveModeDescription": "Listen and identify species in real time",
+  "liveCameraMode": "Live Camera",
+  "liveCameraModeDescription": "Open the camera and identify birds in view in real time",
   "@liveModeDescription": {
     "description": "Description for Live mode on the main menu"
   },
@@ -3565,7 +3567,7 @@
   "@helpBatchAnalysisTitle": {
     "description": "Section title for Batch Analysis help"
   },
-  "helpBatchAnalysisBody": "Batch Analysis is coming soon. It is intended for analyzing multiple recordings together; it cannot be started in the current app. Use File Analysis to analyze one recording at a time.",
+  "helpBatchAnalysisBody": "Pick multiple photos and/or audio files. Photos are identified with the OSEA image models; audio uses BirdNET. Results are grouped by species and capture date, with a life list and CSV export. GPS is stored when EXIF includes it.",
   "@helpBatchAnalysisBody": {
     "description": "Help body text for Batch Analysis mode"
   },
@@ -5679,5 +5681,69 @@
   "uploadProbeRedirected": "This address redirects to a different server, which BirdNET Live does not follow. Ask for the address of the server that actually stores the files.",
   "@uploadProbeRedirected": {
     "description": "Probe failure: the server answered with a redirect to a different host, which is not followed"
-  }
+  },
+  "fieldGuideTitle": "Offline Field Guide",
+  "fieldGuideDownloadButton": "Download Field Guide",
+  "fieldGuideDeleteButton": "Delete Field Guide",
+  "fieldGuideSubtitleNotInstalled": "Download species photos & offline descriptions (~{downloadMb} MB download, ~{installedMb} MB on device)",
+  "@fieldGuideSubtitleNotInstalled": {
+    "placeholders": {
+      "downloadMb": {
+        "type": "int"
+      },
+      "installedMb": {
+        "type": "int"
+      }
+    }
+  },
+  "fieldGuideInstalledSummary": "Offline guide ready · {count} species ({sizeMb} MB)",
+  "@fieldGuideInstalledSummary": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "sizeMb": {
+        "type": "String"
+      }
+    }
+  },
+  "fieldGuideDownloadingDescriptions": "Downloading species descriptions… ({receivedMb}/{totalMb} MB)",
+  "@fieldGuideDownloadingDescriptions": {
+    "placeholders": {
+      "receivedMb": {
+        "type": "String"
+      },
+      "totalMb": {
+        "type": "String"
+      }
+    }
+  },
+  "fieldGuideExtractingDescriptions": "Extracting offline descriptions…",
+  "fieldGuideDownloadingImages": "Downloading species photos… ({done}/{total})",
+  "@fieldGuideDownloadingImages": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "fieldGuideFinalizing": "Finalizing field guide…",
+  "fieldGuideDeleteConfirmTitle": "Delete Field Guide Data?",
+  "fieldGuideDeleteConfirmBody": "This removes all downloaded species photos and offline descriptions to free up storage. You can download them again anytime.",
+  "fieldGuideDownloadFailed": "Download failed: {error}",
+  "@fieldGuideDownloadFailed": {
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "detectionLabelStyleTitle": "Detection Label Style",
+  "detectionLabelStyleSubtitle": "Choose how species names are drawn on photo and live camera results",
+  "detectionLabelStyleRegular": "Regular",
+  "detectionLabelStyleEndfield": "Big Text",
+  "detectionLabelStyleToggleTooltip": "Switch label style"
 }

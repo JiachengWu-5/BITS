@@ -1,7 +1,7 @@
 name: birdnet_live
 description: "Real-time bird species identification using on-device ONNX inference"
 publish_to: 'none'
-version: 1.4.0+229
+version: 1.4.0+232
 
 environment:
   sdk: ^3.13.0
@@ -22,6 +22,7 @@ dependencies:
   # Storage
   shared_preferences: ^2.3.4
   path_provider: ^2.1.5
+  sqflite: ^2.4.2
 
   # Permissions
   permission_handler: ^12.0.1
@@ -85,8 +86,10 @@ dependencies:
   http: ^1.2.2
   path: ^1.9.0
   file_picker: ^12.0.0-beta.5
+  image: 4.5.4
   flutter_map_marker_cluster: ^8.2.2
   qr_flutter: ^4.1.0
+  camera: ^0.12.2
 
 dev_dependencies:
   flutter_test:
@@ -102,16 +105,32 @@ flutter:
 
   assets:
     - assets/images/app-icon.png
+    - assets/images/home_icons/
+    - assets/images/label_style_switch_icon.png
     - assets/images/dummy_species.png
     - assets/images/icon-birdnet.png
     - assets/images/icon-ebird.png
     - assets/images/icon-inat.png
     - assets/images/icon-wikipedia.png
     - assets/images/logo-birdnet-circle.png
+    - assets/fonts/Orbitron-OFL.txt
     - assets/models/
+    - assets/models/osea/
     - assets/species_images/
     - assets/species_data/
     - assets/announcements/
+
+  fonts:
+    - family: LXGWWenKaiMedium
+      fonts:
+        - asset: assets/fonts/LXGWWenKai-Medium.ttf
+    - family: NotoSansHansBlack
+      fonts:
+        - asset: assets/fonts/NotoSansHans-Black.otf
+    - family: Orbitron
+      fonts:
+        - asset: assets/fonts/Orbitron-Black.ttf
+          weight: 900
 
 flutter_launcher_icons:
   android: true

@@ -39,6 +39,8 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/services/asset_pack_service.dart';
 import '../../core/services/location_service.dart';
+import '../batch_id/shared_region.dart';
+import '../live/live_controller.dart' show applyRegionBoost;
 import '../inference/advanced_pooling_params.dart';
 import '../inference/detection_accumulator.dart';
 import '../inference/inference_isolate.dart';
@@ -555,6 +557,8 @@ class FileAnalysisController {
         maxRecords: null,
       );
       final speciesSet = <String>{};
+      // Shared region setting: soft boost for regional species (never removes).
+      final regionBoostNames = await RegionSoundPrior.loadForSavedRegion();
 
       DateTime timestampFor(int startSample) {
         // Timestamp relative to audio file start.
@@ -584,6 +588,7 @@ class FileAnalysisController {
           filtered,
           geoModelSpeciesNames,
         );
+        filtered = applyRegionBoost(filtered, regionBoostNames);
 
         final windowEnd = windowTimestamp.add(
           Duration(milliseconds: (windowDuration * 1000).round()),

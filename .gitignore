@@ -173,3 +173,6 @@ app.*.symbols
 
 # Local secrets (API keys for dev scripts)
 .env
+
+# BITS verification screenshot diffs (local test output)
+test/failures/

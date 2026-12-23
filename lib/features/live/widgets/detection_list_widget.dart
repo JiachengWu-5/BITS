@@ -12,6 +12,7 @@
 // Tapping a detection opens the species info overlay.
 // =============================================================================
 
+import '../../../shared/widgets/species_thumbnail_image.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -541,14 +542,10 @@ class DetectionTile extends ConsumerWidget {
   }
 
   Widget _buildSpeciesImage(AsyncValue<TaxonomyService> taxonomyAsync) {
-    final path =
-        taxonomyAsync.value?.assetImagePath(detection.scientificName) ??
-        'assets/images/dummy_species.png';
-    return Image.asset(
-      path,
+    final path = taxonomyAsync.value?.assetImagePath(detection.scientificName);
+    return SpeciesThumbnailImage(
+      assetImagePath: path,
       fit: BoxFit.cover,
-      errorBuilder: (a, b, c) =>
-          Image.asset('assets/images/dummy_species.png', fit: BoxFit.cover),
     );
   }
 }

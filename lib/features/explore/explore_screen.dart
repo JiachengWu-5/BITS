@@ -35,6 +35,7 @@ import '../../shared/widgets/loading_view.dart';
 import '../history/global_species_history.dart';
 import 'explore_providers.dart';
 import 'explore_tier.dart';
+import 'widgets/field_guide_banner.dart';
 import 'widgets/species_card.dart';
 import 'widgets/species_info_overlay.dart';
 
@@ -396,6 +397,9 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
                       )
                     : const SizedBox(width: double.infinity, height: 0),
               ),
+
+              // ── Optional offline field-guide download/delete banner ──
+              const FieldGuideBanner(),
 
               // ── Body: either geo list or search results ──
               Expanded(

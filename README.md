@@ -1,3 +1,9 @@
+> **关于 BITS / About BITS**
+>
+> BITS 是 BirdNET Live（MIT 许可）的修改版，加入了来自 OSEA（sun-jiao/osea_mobile，GPL-3.0 许可）的照片识别功能。由于包含 GPL 代码，BITS 整体以 **GPL-3.0** 许可证发布，见 [LICENSE](LICENSE)。BITS 是独立项目，**与 BirdNET 团队无关，也未获得 BirdNET 团队的认可或背书**。第三方组件及其许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+>
+> BITS is a modified version of [BirdNET Live](https://github.com/birdnet-team/birdnet-live-app) (MIT) that adds photo identification based on [OSEA](https://github.com/sun-jiao/osea_mobile) (GPL-3.0). Because it includes GPL code, BITS as a whole is licensed under **GPL-3.0**; see [LICENSE](LICENSE). The original MIT license of BirdNET Live is kept in [LICENSE-MIT-BirdNET-Live](LICENSE-MIT-BirdNET-Live). BITS is an independent project and is **not affiliated with or endorsed by the BirdNET team**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components and their licenses.
+
 # BirdNET Live - Professional bioacoustics in your pocket
 
 <p align="center">
@@ -5,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
    <img src="https://img.shields.io/badge/flutter-%3E%3D3.47-blue.svg" alt="Flutter >=3.47">
   <img src="https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows-green.svg" alt="Platforms">
   <img src="https://img.shields.io/badge/version-1.4.0-orange.svg" alt="Version">
@@ -246,7 +252,9 @@ Adding a whole new language touches more files — native Android and iOS string
 
 ## License
 
-- **Source Code**: The source code for this project is licensed under the [MIT License](https://opensource.org/licenses/MIT).
+- **BITS (this repository)**: licensed under the [GNU General Public License v3.0](LICENSE), because it combines BirdNET Live with GPL-3.0 code from OSEA.
+- **BirdNET Live (upstream)**: the original BirdNET Live source code is licensed under the [MIT License](LICENSE-MIT-BirdNET-Live).
+- **Third-party components**: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **Models**: The bundled BirdNET model weights are licensed under the [Apache License 2.0](MODEL_LICENSE).
 
 Please ensure you review and adhere to the specific license terms provided with each model.

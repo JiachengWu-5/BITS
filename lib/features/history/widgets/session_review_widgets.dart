@@ -1881,16 +1881,11 @@ class _SpeciesTileState extends ConsumerState<_SpeciesTile> {
                       height: 32,
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(6),
-                        child: Image.asset(
-                          taxonomyAsync.value?.assetImagePath(
-                                widget.group.scientificName,
-                              ) ??
-                              'assets/images/dummy_species.png',
-                          fit: BoxFit.cover,
-                          errorBuilder: (a, b, c) => Image.asset(
-                            'assets/images/dummy_species.png',
-                            fit: BoxFit.cover,
+                        child: SpeciesThumbnailImage(
+                          assetImagePath: taxonomyAsync.value?.assetImagePath(
+                            widget.group.scientificName,
                           ),
+                          fit: BoxFit.cover,
                         ),
                       ),
                     ),
@@ -3093,12 +3088,12 @@ class _ConfirmSpeciesSheetState extends State<_ConfirmSpeciesSheet> {
               children: [
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: Image.asset(
-                    widget.imagePath ?? 'assets/images/dummy_species.png',
+                  child: SpeciesThumbnailImage(
+                    assetImagePath: widget.imagePath,
                     width: 56,
                     height: 56,
                     fit: BoxFit.cover,
-                    errorBuilder: (a, b, c) => Container(
+                    fallbackBuilder: (_) => Container(
                       width: 56,
                       height: 56,
                       color: theme.colorScheme.surfaceContainerHigh,
@@ -3293,12 +3288,12 @@ class _ReplaceTargetBanner extends ConsumerWidget {
         children: [
           ClipRRect(
             borderRadius: BorderRadius.circular(8),
-            child: Image.asset(
-              imagePath,
+            child: SpeciesThumbnailImage(
+              assetImagePath: imagePath,
               width: 56,
               height: 56,
               fit: BoxFit.cover,
-              errorBuilder: (a, b, c) => Container(
+              fallbackBuilder: (_) => Container(
                 width: 56,
                 height: 56,
                 color: theme.colorScheme.surfaceContainerHigh,
@@ -3366,12 +3361,12 @@ class _SpeciesResultTile extends ConsumerWidget {
     return ListTile(
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(6),
-        child: Image.asset(
-          species.assetImagePath,
+        child: SpeciesThumbnailImage(
+          assetImagePath: species.assetImagePath,
           width: 48,
           height: 48,
           fit: BoxFit.cover,
-          errorBuilder: (a, b, c) => Container(
+          fallbackBuilder: (_) => Container(
             width: 48,
             height: 48,
             color: theme.colorScheme.surfaceContainerHighest,

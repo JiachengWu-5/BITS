@@ -39,6 +39,7 @@
 //   5. Species detection list — expandable rows, scrollable.
 // =============================================================================
 
+import '../../shared/widgets/species_thumbnail_image.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';

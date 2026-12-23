@@ -4,24 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:birdnet_live/l10n/app_localizations.dart';
-import 'package:birdnet_live/shared/utils/app_icons.dart';
 
 import '../../core/theme/app_theme.dart';
-import '../about/about_screen.dart';
-import '../aru/aru_active_screen.dart';
-import '../aru/aru_controller.dart';
-import '../aru/aru_providers.dart';
-import '../aru/aru_setup_screen.dart';
 import '../explore/explore_screen.dart';
 import '../explore/explore_providers.dart';
 import '../history/session_library_screen.dart';
 import '../live/live_screen.dart';
 import '../live/live_providers.dart';
 import '../file_analysis/file_analysis_screen.dart';
+import '../batch_id/batch_id_screen.dart';
+import '../batch_id/live_camera_screen.dart';
 import '../live/live_session.dart';
-import '../point_count/point_count_setup_screen.dart';
 import '../settings/settings_screen.dart';
-import '../survey/survey_setup_screen.dart';
 import '../../shared/providers/settings_providers.dart';
 import '../../shared/utils/session_type_visuals.dart';
 import 'help_screen.dart';
@@ -367,10 +361,12 @@ class _LogoHeader extends ConsumerWidget {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Mode Carousel — 2 pages of 2×2 cards with indicators
+// Mode Grid — one page with four cards: Live, real-time viewfinder,
+// file analysis and batch analysis. Point Count, Survey and ARU are no longer
+// offered from the home screen.
 // ─────────────────────────────────────────────────────────────────────────────
 
-class _ModeCarousel extends ConsumerStatefulWidget {
+class _ModeCarousel extends ConsumerWidget {
   const _ModeCarousel({
     required this.l10n,
     required this.theme,
@@ -381,24 +377,10 @@ class _ModeCarousel extends ConsumerStatefulWidget {
   final bool isTablet;
 
   @override
-  ConsumerState<_ModeCarousel> createState() => _ModeCarouselState();
-}
-
-class _ModeCarouselState extends ConsumerState<_ModeCarousel> {
-  final PageController _pageController = PageController();
-  int _currentPage = 0;
-
-  @override
-  void dispose() {
-    _pageController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final double maxWidth = widget.isTablet ? 550 : 400;
-    final double aspectRatio = widget.isTablet ? 1.2 : 1.0;
-    final double spacing = widget.isTablet ? 12 : 10;
+  Widget build(BuildContext context, WidgetRef ref) {
+    final double maxWidth = isTablet ? 550 : 400;
+    final double aspectRatio = isTablet ? 1.2 : 1.0;
+    final double spacing = isTablet ? 12 : 10;
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxWidth: maxWidth),
@@ -414,201 +396,102 @@ class _ModeCarouselState extends ConsumerState<_ModeCarousel> {
           final gridHeight = cellHeight * 2 + spacing;
           final pageMargin = EdgeInsets.symmetric(horizontal: pageOuterSpacing);
 
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                height: gridHeight,
-                child: PageView(
-                  controller: _pageController,
-                  onPageChanged: (page) {
-                    setState(() {
-                      _currentPage = page;
-                    });
-                  },
-                  children: [
-                    // Page 1 — Live recording modes
-                    Padding(
-                      padding: pageMargin,
-                      child: GridView.count(
-                        padding: EdgeInsets.zero,
-                        crossAxisCount: 2,
-                        crossAxisSpacing: spacing,
-                        mainAxisSpacing: spacing,
-                        physics: const NeverScrollableScrollPhysics(),
-                        childAspectRatio: aspectRatio,
-                        children: [
-                          _ModeCard(
-                            icon: sessionTypeIcon(SessionType.live),
-                            label: widget.l10n.liveMode,
-                            description: widget.l10n.liveModeDescription,
-                            accentColor: sessionTypeAccentColor(
-                              widget.theme,
-                              SessionType.live,
-                            ),
-                            isTablet: widget.isTablet,
-                            onTap: () => _openLive(context),
-                          ),
-                          _ModeCard(
-                            icon: sessionTypeIcon(SessionType.pointCount),
-                            label: widget.l10n.pointCountMode,
-                            description: widget.l10n.pointCountModeDescription,
-                            accentColor: sessionTypeAccentColor(
-                              widget.theme,
-                              SessionType.pointCount,
-                            ),
-                            isTablet: widget.isTablet,
-                            onTap: () => _openPointCount(context),
-                          ),
-                          _ModeCard(
-                            icon: sessionTypeIcon(SessionType.survey),
-                            label: widget.l10n.surveyMode,
-                            description: widget.l10n.surveyModeDescription,
-                            accentColor: sessionTypeAccentColor(
-                              widget.theme,
-                              SessionType.survey,
-                            ),
-                            isTablet: widget.isTablet,
-                            onTap: () => _openSurvey(context),
-                          ),
-                          _ModeCard(
-                            icon: sessionTypeIcon(SessionType.aru),
-                            label: widget.l10n.aruMode,
-                            description: widget.l10n.aruModeDescription,
-                            accentColor: sessionTypeAccentColor(
-                              widget.theme,
-                              SessionType.aru,
-                            ),
-                            isTablet: widget.isTablet,
-                            onTap: () => _openAru(context, ref),
-                          ),
-                        ],
-                      ),
-                    ),
-                    // Page 2 — File workflows
-                    Padding(
-                      padding: pageMargin,
-                      child: GridView.count(
-                        padding: EdgeInsets.zero,
-                        crossAxisCount: 2,
-                        crossAxisSpacing: spacing,
-                        mainAxisSpacing: spacing,
-                        physics: const NeverScrollableScrollPhysics(),
-                        childAspectRatio: aspectRatio,
-                        children: [
-                          _ModeCard(
-                            icon: sessionTypeIcon(SessionType.fileUpload),
-                            label: widget.l10n.fileAnalysisMode,
-                            description:
-                                widget.l10n.fileAnalysisModeDescription,
-                            accentColor: sessionTypeAccentColor(
-                              widget.theme,
-                              SessionType.fileUpload,
-                            ),
-                            isTablet: widget.isTablet,
-                            onTap: () => _openFileAnalysis(context),
-                          ),
-                          _ModeCard(
-                            icon: sessionTypeIcon(SessionType.batchAnalysis),
-                            label: widget.l10n.batchAnalysisMode,
-                            description:
-                                widget.l10n.batchAnalysisModeDescription,
-                            accentColor: sessionTypeAccentColor(
-                              widget.theme,
-                              SessionType.batchAnalysis,
-                            ),
-                            isTablet: widget.isTablet,
-                            comingSoon: true,
-                            onTap: () => _showComingSoonSnackBar(
-                              context,
-                              widget.l10n.batchAnalysisMode,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+          return SizedBox(
+            height: gridHeight,
+            child: Padding(
+              padding: pageMargin,
+              child: GridView.count(
+                padding: EdgeInsets.zero,
+                crossAxisCount: 2,
+                crossAxisSpacing: spacing,
+                mainAxisSpacing: spacing,
+                physics: const NeverScrollableScrollPhysics(),
+                childAspectRatio: aspectRatio,
+                children: _homeModeCards(
+                  context,
+                  l10n: l10n,
+                  theme: theme,
+                  isTablet: isTablet,
                 ),
               ),
-              const SizedBox(height: 16),
-              // Page Indicator Dots
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: List.generate(2, (index) {
-                  final isSelected = _currentPage == index;
-                  return AnimatedContainer(
-                    duration: const Duration(milliseconds: 250),
-                    margin: const EdgeInsets.symmetric(horizontal: 4),
-                    height: 8,
-                    width: isSelected ? 18 : 8,
-                    decoration: BoxDecoration(
-                      color: isSelected
-                          ? widget.theme.colorScheme.primary
-                          : widget.theme.colorScheme.onSurface.withAlpha(50),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  );
-                }),
-              ),
-            ],
+            ),
           );
         },
       ),
     );
   }
-
-  void _openLive(BuildContext context) {
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(builder: (_) => const LiveScreen()));
-  }
-
-  void _openPointCount(BuildContext context) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const PointCountSetupScreen()),
-    );
-  }
-
-  void _openSurvey(BuildContext context) {
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute<void>(builder: (_) => const SurveySetupScreen()));
-  }
-
-  void _openFileAnalysis(BuildContext context) {
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute<void>(builder: (_) => const FileAnalysisScreen()));
-  }
-
-  void _openAru(BuildContext context, WidgetRef ref) {
-    final session = ref.read(aruSessionProvider);
-    final state = ref.read(aruStateProvider);
-    if (session != null &&
-        state != AruControllerState.completed &&
-        state != AruControllerState.idle) {
-      Navigator.of(
-        context,
-      ).push(MaterialPageRoute<void>(builder: (_) => const AruActiveScreen()));
-    } else {
-      Navigator.of(
-        context,
-      ).push(MaterialPageRoute<void>(builder: (_) => const AruSetupScreen()));
-    }
-  }
-
-  void _showComingSoonSnackBar(BuildContext context, String modeLabel) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('$modeLabel: ${widget.l10n.comingSoon}'),
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+/// User-drawn home-screen icons (low-poly geometric style).
+abstract final class _HomeIcons {
+  static const String _dir = 'assets/images/home_icons';
+  static const String live = '$_dir/1_live.png';
+  static const String liveCamera = '$_dir/2_live_camera.png';
+  static const String fileAnalysis = '$_dir/3_file_analysis.png';
+  static const String batchAnalysis = '$_dir/4_batch_analysis.png';
+  static const String sessionList = '$_dir/5_session_list.png';
+  static const String explore = '$_dir/6_explore.png';
+  static const String settings = '$_dir/7_settings.png';
+  static const String help = '$_dir/8_help.png';
+}
+
+/// The four home entries, in order: Live, 实时取景识别, 文件分析, 批量分析.
+List<Widget> _homeModeCards(
+  BuildContext context, {
+  required AppLocalizations l10n,
+  required ThemeData theme,
+  required bool isTablet,
+  bool compact = false,
+}) {
+  return [
+    _ModeCard(
+      iconAsset: _HomeIcons.live,
+      label: l10n.liveMode,
+      description: l10n.liveModeDescription,
+      accentColor: sessionTypeAccentColor(theme, SessionType.live),
+      isTablet: isTablet,
+      compact: compact,
+      onTap: () => Navigator.of(context)
+          .push(MaterialPageRoute<void>(builder: (_) => const LiveScreen())),
+    ),
+    _ModeCard(
+      iconAsset: _HomeIcons.liveCamera,
+      label: l10n.liveCameraMode,
+      description: l10n.liveCameraModeDescription,
+      accentColor: sessionTypeAccentColor(theme, SessionType.batchAnalysis),
+      isTablet: isTablet,
+      compact: compact,
+      // Opens the camera viewfinder directly, not through batch analysis.
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => const LiveCameraFromSettingsScreen(),
+        ),
+      ),
+    ),
+    _ModeCard(
+      iconAsset: _HomeIcons.fileAnalysis,
+      label: l10n.fileAnalysisMode,
+      description: l10n.fileAnalysisModeDescription,
+      accentColor: sessionTypeAccentColor(theme, SessionType.fileUpload),
+      isTablet: isTablet,
+      compact: compact,
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const FileAnalysisScreen()),
+      ),
+    ),
+    _ModeCard(
+      iconAsset: _HomeIcons.batchAnalysis,
+      label: l10n.batchAnalysisMode,
+      description: l10n.batchAnalysisModeDescription,
+      accentColor: sessionTypeAccentColor(theme, SessionType.batchAnalysis),
+      isTablet: isTablet,
+      compact: compact,
+      onTap: () => Navigator.of(context)
+          .push(MaterialPageRoute<void>(builder: (_) => const BatchIdScreen())),
+    ),
+  ];
+}
+
 // Individual mode card
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -634,122 +517,18 @@ class _LandscapeModeGrid extends ConsumerWidget {
       child: GridView.count(
         padding: EdgeInsets.zero,
         shrinkWrap: true,
-        crossAxisCount: 3,
+        crossAxisCount: 2,
         crossAxisSpacing: spacing,
         mainAxisSpacing: spacing,
         physics: const NeverScrollableScrollPhysics(),
         childAspectRatio: aspectRatio,
-        children: [
-          _ModeCard(
-            icon: sessionTypeIcon(SessionType.live),
-            label: l10n.liveMode,
-            description: l10n.liveModeDescription,
-            accentColor: sessionTypeAccentColor(theme, SessionType.live),
-            isTablet: isTablet,
-            compact: true,
-            onTap: () => _openLive(context),
-          ),
-          _ModeCard(
-            icon: sessionTypeIcon(SessionType.pointCount),
-            label: l10n.pointCountMode,
-            description: l10n.pointCountModeDescription,
-            accentColor: sessionTypeAccentColor(theme, SessionType.pointCount),
-            isTablet: isTablet,
-            compact: true,
-            onTap: () => _openPointCount(context),
-          ),
-          _ModeCard(
-            icon: sessionTypeIcon(SessionType.survey),
-            label: l10n.surveyMode,
-            description: l10n.surveyModeDescription,
-            accentColor: sessionTypeAccentColor(theme, SessionType.survey),
-            isTablet: isTablet,
-            compact: true,
-            onTap: () => _openSurvey(context),
-          ),
-          _ModeCard(
-            icon: sessionTypeIcon(SessionType.aru),
-            label: l10n.aruMode,
-            description: l10n.aruModeDescription,
-            accentColor: sessionTypeAccentColor(theme, SessionType.aru),
-            isTablet: isTablet,
-            compact: true,
-            onTap: () => _openAru(context, ref),
-          ),
-          _ModeCard(
-            icon: sessionTypeIcon(SessionType.fileUpload),
-            label: l10n.fileAnalysisMode,
-            description: l10n.fileAnalysisModeDescription,
-            accentColor: sessionTypeAccentColor(theme, SessionType.fileUpload),
-            isTablet: isTablet,
-            compact: true,
-            onTap: () => _openFileAnalysis(context),
-          ),
-          _ModeCard(
-            icon: sessionTypeIcon(SessionType.batchAnalysis),
-            label: l10n.batchAnalysisMode,
-            description: l10n.batchAnalysisModeDescription,
-            accentColor: sessionTypeAccentColor(
-              theme,
-              SessionType.batchAnalysis,
-            ),
-            isTablet: isTablet,
-            compact: true,
-            comingSoon: true,
-            onTap: () =>
-                _showComingSoonSnackBar(context, l10n.batchAnalysisMode),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _openLive(BuildContext context) {
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(builder: (_) => const LiveScreen()));
-  }
-
-  void _openPointCount(BuildContext context) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const PointCountSetupScreen()),
-    );
-  }
-
-  void _openSurvey(BuildContext context) {
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute<void>(builder: (_) => const SurveySetupScreen()));
-  }
-
-  void _openFileAnalysis(BuildContext context) {
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute<void>(builder: (_) => const FileAnalysisScreen()));
-  }
-
-  void _openAru(BuildContext context, WidgetRef ref) {
-    final session = ref.read(aruSessionProvider);
-    final state = ref.read(aruStateProvider);
-    if (session != null &&
-        state != AruControllerState.completed &&
-        state != AruControllerState.idle) {
-      Navigator.of(
-        context,
-      ).push(MaterialPageRoute<void>(builder: (_) => const AruActiveScreen()));
-    } else {
-      Navigator.of(
-        context,
-      ).push(MaterialPageRoute<void>(builder: (_) => const AruSetupScreen()));
-    }
-  }
-
-  void _showComingSoonSnackBar(BuildContext context, String modeLabel) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('$modeLabel: ${l10n.comingSoon}'),
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
+        children: _homeModeCards(
+          context,
+          l10n: l10n,
+          theme: theme,
+          isTablet: isTablet,
+          compact: true,
+        ),
       ),
     );
   }
@@ -757,7 +536,7 @@ class _LandscapeModeGrid extends ConsumerWidget {
 
 class _ModeCard extends StatelessWidget {
   const _ModeCard({
-    required this.icon,
+    required this.iconAsset,
     required this.label,
     required this.description,
     required this.accentColor,
@@ -767,7 +546,8 @@ class _ModeCard extends StatelessWidget {
     this.onTap,
   });
 
-  final IconData icon;
+  /// Drawn home icon (transparent PNG), shown in its original colors.
+  final String iconAsset;
   final String label;
   final String description;
   final Color accentColor;
@@ -779,7 +559,6 @@ class _ModeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
     final isBrandTheme = isBrandThemeColorScheme(theme.colorScheme);
     final highContrast = AppTheme.isHighContrastTheme(theme);
     final cardColor = isBrandTheme
@@ -817,24 +596,17 @@ class _ModeCard extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Container(
+                  Image.asset(
+                    iconAsset,
                     width: compact
-                        ? (isTablet ? 42 : 34)
-                        : (isTablet ? 52 : 44),
+                        ? (isTablet ? 76 : 60)
+                        : (isTablet ? 104 : 84),
                     height: compact
-                        ? (isTablet ? 42 : 34)
-                        : (isTablet ? 52 : 44),
-                    decoration: BoxDecoration(
-                      color: isBrandTheme
-                          ? accentColor.withAlpha(isDark ? 50 : 30)
-                          : accentColor.withAlpha(36),
-                      borderRadius: BorderRadius.circular(isTablet ? 16 : 14),
-                    ),
-                    child: Icon(
-                      icon,
-                      color: accentColor,
-                      size: isTablet ? 28 : 24,
-                    ),
+                        ? (isTablet ? 76 : 60)
+                        : (isTablet ? 104 : 84),
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.medium,
+                    excludeFromSemantics: true,
                   ),
                   if (comingSoon)
                     Container(
@@ -858,7 +630,7 @@ class _ModeCard extends StatelessWidget {
                 ],
               ),
               SizedBox(
-                height: compact ? (isTablet ? 10 : 8) : (isTablet ? 18 : 12),
+                height: compact ? (isTablet ? 8 : 6) : (isTablet ? 12 : 8),
               ),
               Text(
                 label,
@@ -903,7 +675,8 @@ class _ModeCard extends StatelessWidget {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Footer — 5 items that wrap naturally
+// Footer — one row of 4 items: Sessions, Explore, Settings, Help (About is
+// reached from the Help screen)
 // ─────────────────────────────────────────────────────────────────────────────
 
 class _Footer extends StatelessWidget {
@@ -933,7 +706,7 @@ class _Footer extends StatelessWidget {
         // slot. Settings sits near the end where infrequent prefs
         // belong (#33).
         _FooterButton(
-          icon: AppIcons.libraryMusic,
+          iconAsset: _HomeIcons.sessionList,
           label: l10n.sessionLibraryTitle,
           color: color,
           fontSize: fontSize,
@@ -945,7 +718,7 @@ class _Footer extends StatelessWidget {
           ),
         ),
         _FooterButton(
-          icon: AppIcons.searchRounded,
+          iconAsset: _HomeIcons.explore,
           label: l10n.exploreMode,
           color: color,
           fontSize: fontSize,
@@ -955,7 +728,7 @@ class _Footer extends StatelessWidget {
           ),
         ),
         _FooterButton(
-          icon: AppIcons.tuneRounded,
+          iconAsset: _HomeIcons.settings,
           label: l10n.settings,
           color: color,
           fontSize: fontSize,
@@ -965,7 +738,7 @@ class _Footer extends StatelessWidget {
           ),
         ),
         _FooterButton(
-          icon: AppIcons.helpOutlineRounded,
+          iconAsset: _HomeIcons.help,
           label: l10n.helpTitle,
           color: color,
           fontSize: fontSize,
@@ -974,16 +747,6 @@ class _Footer extends StatelessWidget {
             context,
           ).push(MaterialPageRoute<void>(builder: (_) => const HelpScreen())),
         ),
-        _FooterButton(
-          icon: AppIcons.infoOutline,
-          label: l10n.about,
-          color: color,
-          fontSize: fontSize,
-          isTablet: isTablet,
-          onPressed: () => Navigator.of(
-            context,
-          ).push(MaterialPageRoute<void>(builder: (_) => const AboutScreen())),
-        ),
       ],
     );
   }
@@ -991,7 +754,7 @@ class _Footer extends StatelessWidget {
 
 class _FooterButton extends StatelessWidget {
   const _FooterButton({
-    required this.icon,
+    required this.iconAsset,
     required this.label,
     required this.color,
     required this.onPressed,
@@ -999,7 +762,8 @@ class _FooterButton extends StatelessWidget {
     this.isTablet = false,
   });
 
-  final IconData icon;
+  /// Drawn home icon (transparent PNG), shown in its original colors.
+  final String iconAsset;
   final String label;
   final Color color;
   final VoidCallback onPressed;
@@ -1008,17 +772,35 @@ class _FooterButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TextButton.icon(
+    // Drawn icon above the label, so the detailed drawing stays readable
+    // while all four buttons still fit on one row on a phone.
+    final iconSize = isTablet ? 56.0 : 44.0;
+    return TextButton(
       onPressed: onPressed,
-      icon: Icon(icon, size: isTablet ? 24 : 20, color: color),
-      label: Text(
-        label,
-        style: TextStyle(color: color, fontSize: fontSize),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Image.asset(
+            iconAsset,
+            width: iconSize,
+            height: iconSize,
+            fit: BoxFit.contain,
+            filterQuality: FilterQuality.medium,
+            excludeFromSemantics: true,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            label,
+            style: TextStyle(color: color, fontSize: fontSize),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
       ),
       style: TextButton.styleFrom(
         padding: EdgeInsets.symmetric(
-          horizontal: isTablet ? 12 : 8,
-          vertical: isTablet ? 10 : 8,
+          horizontal: isTablet ? 12 : 6,
+          vertical: isTablet ? 8 : 6,
         ),
         minimumSize: Size(isTablet ? 76 : 64, isTablet ? 48 : 44),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,

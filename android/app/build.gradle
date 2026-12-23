@@ -62,8 +62,10 @@ android {
             // inside it. armeabi-v7a (~9 MB) and 32-bit x86 are dropped.
             // Play serves one ABI per device, so phones download nothing
             // extra; the universal APK carries both ABIs.
+            // Lite arm64 build: x86_64 is also dropped (phones are arm64).
             excludes += [
                 'lib/x86/**',
+                'lib/x86_64/**',
                 'lib/armeabi-v7a/**',
             ]
         }

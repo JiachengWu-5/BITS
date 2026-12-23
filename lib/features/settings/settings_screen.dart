@@ -1,3 +1,5 @@
+import '../../shared/widgets/detection_label_style_toggle.dart';
+import '../explore/widgets/field_guide_banner.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -15,6 +17,8 @@ import '../../shared/widgets/content_width_constraint.dart';
 import '../../shared/widgets/inference_rate_limit_note.dart';
 import '../../shared/widgets/map_picker_screen.dart';
 import '../about/about_screen.dart';
+import '../batch_id/region_setting_dialog.dart';
+import '../batch_id/shared_region.dart';
 import '../announcements/announcements_providers.dart';
 import '../announcements/widgets/announcements_settings_section.dart';
 import '../audio/widgets/audio_source_tile.dart';
@@ -662,6 +666,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             subtitle: l10n.settingsGeneralDescription,
                             children: [
                               _LanguageTile(l10n: l10n),
+                              const _RegionSettingTile(),
                               _SpeciesLanguageTile(l10n: l10n),
                               SwitchListTile(
                                 title: SettingHelpTitle(
@@ -1524,6 +1529,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               ),
                             ],
                           ),
+
+                        // --- Detection Label Style & Offline Field Guide ---
+                        if (_showSection('about')) ...[
+                          const SliverToBoxAdapter(
+                            child: DetectionLabelStyleSettingsTile(),
+                          ),
+                          const SliverToBoxAdapter(
+                            child: FieldGuideBanner(inSettings: true),
+                          ),
+                        ],
 
                         // --- About ---
                         if (_showSection('about'))
@@ -3106,6 +3121,52 @@ class _InertWhile extends StatelessWidget {
     return TickerMode(
       enabled: !inert,
       child: ExcludeFocus(excluding: inert, child: child),
+    );
+  }
+}
+
+
+/// Shared region for photo and sound identification (soft preference).
+class _RegionSettingTile extends StatefulWidget {
+  const _RegionSettingTile();
+
+  @override
+  State<_RegionSettingTile> createState() => _RegionSettingTileState();
+}
+
+class _RegionSettingTileState extends State<_RegionSettingTile> {
+  RegionSetting _setting = const RegionSetting();
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    final s = await RegionSetting.load();
+    if (mounted) setState(() => _setting = s);
+  }
+
+  Future<void> _edit() async {
+    await _reload();
+    if (!mounted) return;
+    final chosen = await showRegionSettingDialog(context, _setting);
+    if (chosen == null) return;
+    await chosen.save();
+    if (mounted) setState(() => _setting = chosen);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      leading: const Icon(Icons.travel_explore),
+      title: const Text('识别地区（照片和声音共用）'),
+      subtitle: Text(
+        _setting.labelZh + '。该地区可能出现的鸟种分数会提高，其他鸟种不会被删除。',
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: _edit,
     );
   }
 }

@@ -9,6 +9,7 @@
 // Accessible from the Home screen footer.
 // =============================================================================
 
+import '../../shared/widgets/species_thumbnail_image.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -1578,10 +1579,10 @@ class _SpeciesGroupedView extends ConsumerWidget {
               width: imageWidth,
               height: imageHeight,
               child: taxon != null
-                  ? Image.asset(
-                      taxon.assetImagePath,
+                  ? SpeciesThumbnailImage(
+                      assetImagePath: taxon.assetImagePath,
                       fit: BoxFit.cover,
-                      errorBuilder: (a, b, c) => ColoredBox(
+                      fallbackBuilder: (_) => ColoredBox(
                         color: theme.colorScheme.surfaceContainerHighest,
                         child: Icon(
                           AppIcons.brokenImage,

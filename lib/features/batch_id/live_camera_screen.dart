@@ -1,0 +1,959 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../shared/utils/uuid.dart';
+import '../history/services/share_file_params.dart';
+import '../../shared/providers/detection_label_style_provider.dart';
+import '../../shared/widgets/detection_label_style_toggle.dart';
+import 'batch_detail_screen.dart';
+import 'batch_id_controller.dart';
+import 'batch_record.dart';
+import 'batch_store.dart';
+import 'osea_image_engine.dart';
+import 'region_distribution.dart';
+
+/// Real-time camera identification: SSD bird detection + OSEA classification on
+/// preview frames, throttled to a few inferences per second. Frames arriving
+/// while an inference is running are dropped.
+class LiveCameraScreen extends ConsumerStatefulWidget {
+  const LiveCameraScreen({
+    super.key,
+    required this.threshold,
+    this.regionMode = RegionFilterMode.off,
+    this.regionPresetId = 'hongkong',
+    this.manualLat,
+    this.manualLng,
+  });
+
+  final double threshold;
+  final RegionFilterMode regionMode;
+  final String regionPresetId;
+  final double? manualLat;
+  final double? manualLng;
+
+  @override
+  ConsumerState<LiveCameraScreen> createState() => _LiveCameraScreenState();
+}
+
+class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
+    with WidgetsBindingObserver {
+  CameraController? _camera;
+  List<CameraDescription> _cameras = const [];
+  int _cameraIndex = 0;
+  final OseaImageEngine _engine = OseaImageEngine();
+  final RegionDistribution _regionDb = RegionDistribution();
+  String _regionLabel = '地区筛选：关';
+  String? _error;
+  bool _initializing = true;
+
+  bool _busy = false;
+  bool _paused = false;
+  DateTime _lastStart = DateTime.fromMillisecondsSinceEpoch(0);
+  /// Target about 5 fps: start a new frame at most every 200 ms (frames that
+  /// arrive while one is being processed are dropped).
+  static const Duration minInterval = Duration(milliseconds: 200);
+
+  /// Run the padded / tiled detection stages only after this many consecutive
+  /// frames found no bird with full-image detection.
+  static const int extrasAfterMisses = 3;
+  int _consecutiveMisses = 0;
+  String _lastStage = '-';
+  int _lastBoxes = 0;
+
+  List<BatchDetection> _detections = const [];
+  Size? _analyzedSize; // upright frame size the boxes refer to
+  double _lastMs = 0;
+  double _avgMs = 0;
+  int _frames = 0;
+  bool _saving = false;
+  String? _savedMessage;
+
+  // Pinch zoom, like the phone camera.
+  double _minZoom = 1.0;
+  double _maxZoom = 1.0;
+  double _zoom = 1.0;
+  double _zoomAtScaleStart = 1.0;
+  double? _pendingZoom;
+  bool _zoomApplying = false;
+
+  // Video recording.
+  bool _recording = false;
+  bool _recordBusy = false;
+  DateTime? _recordStartedAt;
+  Timer? _recordTicker;
+
+  @override
+  void initState() {
+    super.initState();
+    _initRegion();
+    WidgetsBinding.instance.addObserver(this);
+    _setup();
+  }
+
+  Future<void> _setup() async {
+    try {
+      await _engine.load();
+      _cameras = await availableCameras();
+      if (_cameras.isEmpty) {
+        throw Exception('没有可用的摄像头');
+      }
+      final back = _cameras.indexWhere(
+          (c) => c.lensDirection == CameraLensDirection.back);
+      _cameraIndex = back >= 0 ? back : 0;
+      await _startCamera();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _initializing = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _startCamera() async {
+    final controller = CameraController(
+      _cameras[_cameraIndex],
+      ResolutionPreset.medium,
+      // Recorded videos include sound; if the microphone permission is
+      // denied the plugin records video only.
+      enableAudio: true,
+      imageFormatGroup: ImageFormatGroup.yuv420,
+    );
+    await controller.initialize();
+    await controller.startImageStream(_onFrame);
+    await _loadZoomRange(controller);
+    if (!mounted) {
+      await controller.dispose();
+      return;
+    }
+    setState(() {
+      _camera = controller;
+      _initializing = false;
+      _error = null;
+    });
+  }
+
+  Future<void> _loadZoomRange(CameraController controller) async {
+    try {
+      _minZoom = await controller.getMinZoomLevel();
+      _maxZoom = await controller.getMaxZoomLevel();
+    } catch (_) {
+      _minZoom = 1.0;
+      _maxZoom = 1.0;
+    }
+    if (_maxZoom < _minZoom) _maxZoom = _minZoom;
+    _zoom = 1.0.clamp(_minZoom, _maxZoom).toDouble();
+  }
+
+  void _onScaleStart(ScaleStartDetails details) {
+    _zoomAtScaleStart = _zoom;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount < 2) return;
+    final target =
+        (_zoomAtScaleStart * details.scale).clamp(_minZoom, _maxZoom).toDouble();
+    if ((target - _zoom).abs() < 0.01) return;
+    setState(() => _zoom = target);
+    _pendingZoom = target;
+    _applyPendingZoom();
+  }
+
+  /// Applies the newest requested zoom; requests arriving while one is in
+  /// flight are coalesced so the camera is not flooded.
+  Future<void> _applyPendingZoom() async {
+    if (_zoomApplying) return;
+    _zoomApplying = true;
+    try {
+      while (_pendingZoom != null) {
+        final z = _pendingZoom!;
+        _pendingZoom = null;
+        final c = _camera;
+        if (c == null || !c.value.isInitialized) break;
+        try {
+          await c.setZoomLevel(z);
+        } catch (e) {
+          debugPrint('[LiveCamera] zoom failed: $e');
+        }
+      }
+    } finally {
+      _zoomApplying = false;
+    }
+  }
+
+  Future<Directory> _recordingsDir() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final out = Directory('${dir.path}/live_recordings');
+    await out.create(recursive: true);
+    return out;
+  }
+
+  String _recordingName(DateTime stamp) {
+    return 'rec_${stamp.year}${_two(stamp.month)}${_two(stamp.day)}_'
+        '${_two(stamp.hour)}${_two(stamp.minute)}${_two(stamp.second)}.mp4';
+  }
+
+  Future<void> _toggleRecording() async {
+    if (_recordBusy) return;
+    if (_recording) {
+      await _stopRecording();
+    } else {
+      await _startRecording();
+    }
+  }
+
+  Future<void> _startRecording() async {
+    final c = _camera;
+    if (c == null || !c.value.isInitialized || _saving) return;
+    setState(() {
+      _recordBusy = true;
+      _savedMessage = null;
+    });
+    try {
+      // The image stream used for identification cannot be started while a
+      // recording is running, so stop it and ask the recorder to keep
+      // delivering frames (startVideoRecording onAvailable).
+      if (c.value.isStreamingImages) {
+        await c.stopImageStream();
+      }
+      try {
+        await c.startVideoRecording(onAvailable: _onFrame);
+      } catch (e) {
+        debugPrint('[LiveCamera] recording with frames failed: $e');
+        // Keep identification running rather than recording without it.
+        if (!c.value.isStreamingImages) {
+          await c.startImageStream(_onFrame);
+        }
+        if (mounted) {
+          setState(() => _savedMessage = '无法在保持实时识别的同时录制：$e');
+        }
+        return;
+      }
+      _recordStartedAt = DateTime.now();
+      _recordTicker?.cancel();
+      _recordTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+      if (mounted) setState(() => _recording = true);
+    } catch (e) {
+      if (mounted) setState(() => _savedMessage = '无法开始录制：$e');
+    } finally {
+      if (mounted) setState(() => _recordBusy = false);
+    }
+  }
+
+  Future<void> _stopRecording({bool showResult = true}) async {
+    final c = _camera;
+    if (c == null || !_recording) return;
+    _recordBusy = true;
+    _recordTicker?.cancel();
+    _recordTicker = null;
+    try {
+      final file = await c.stopVideoRecording();
+      final dir = await _recordingsDir();
+      final name = _recordingName(_recordStartedAt ?? DateTime.now());
+      final dest = '${dir.path}/$name';
+      try {
+        await File(file.path).rename(dest);
+      } catch (_) {
+        await File(file.path).copy(dest);
+        try {
+          await File(file.path).delete();
+        } catch (_) {}
+      }
+      if (mounted && showResult) {
+        setState(() =>
+            _savedMessage = '录制已保存：$name\n可点右上角“录制的视频”查看或分享');
+      }
+    } catch (e) {
+      if (mounted && showResult) setState(() => _savedMessage = '停止录制失败：$e');
+    } finally {
+      _recording = false;
+      _recordStartedAt = null;
+      // Resume plain identification streaming.
+      try {
+        if (c.value.isInitialized && !c.value.isStreamingImages) {
+          await c.startImageStream(_onFrame);
+        }
+      } catch (e) {
+        debugPrint('[LiveCamera] resume stream failed: $e');
+      }
+      _recordBusy = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  String _recordElapsed() {
+    final start = _recordStartedAt;
+    if (start == null) return '00:00';
+    final d = DateTime.now().difference(start);
+    return '${_two(d.inMinutes)}:${_two(d.inSeconds % 60)}';
+  }
+
+  Future<void> _showRecordings() async {
+    final dir = await _recordingsDir();
+    final files = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.mp4'))
+        .toList()
+      ..sort((a, b) => b.path.compareTo(a.path));
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: files.isEmpty
+            ? const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text('还没有录制的视频。点取景画面下方的红色按钮开始录制。'),
+              )
+            : ListView(
+                shrinkWrap: true,
+                children: [
+                  const ListTile(
+                    title: Text('录制的视频'),
+                    subtitle:
+                        Text('保存在应用内部存储的 live_recordings 文件夹，点“分享”可存到相册或文件。'),
+                  ),
+                  for (final f in files)
+                    ListTile(
+                      leading: const Icon(Icons.movie_outlined),
+                      title: Text(f.uri.pathSegments.last),
+                      subtitle: Text(
+                          '${(f.lengthSync() / 1024 / 1024).toStringAsFixed(1)} MB'),
+                      trailing: IconButton(
+                        tooltip: '分享',
+                        icon: const Icon(Icons.share_outlined),
+                        onPressed: () => SharePlus.instance.share(
+                          shareParamsForFile(f.path),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras.length < 2 || _recording || _recordBusy) return;
+    final old = _camera;
+    setState(() {
+      _camera = null;
+      _initializing = true;
+      _detections = const [];
+      _consecutiveMisses = 0;
+    });
+    if (old != null) {
+      try {
+        await old.stopImageStream();
+      } catch (_) {}
+      await old.dispose();
+    }
+    _cameraIndex = (_cameraIndex + 1) % _cameras.length;
+    try {
+      await _startCamera();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _initializing = false;
+        });
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final c = _camera;
+    if (c == null || !c.value.isInitialized) return;
+    if (state == AppLifecycleState.inactive) {
+      _paused = true;
+      if (_recording && !_recordBusy) {
+        unawaited(_stopRecording());
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      _paused = false;
+    }
+  }
+
+  void _onFrame(CameraImage frame) {
+    if (_busy || _paused || _saving) return;
+    final now = DateTime.now();
+    if (now.difference(_lastStart) < minInterval) return;
+    _busy = true;
+    _lastStart = now;
+    _processFrame(frame).whenComplete(() => _busy = false);
+  }
+
+  Future<void> _processFrame(CameraImage frame) async {
+    final sw = Stopwatch()..start();
+    try {
+      var image = yuv420ToImage(frame);
+      if (image == null) return;
+      final rotation = _cameras[_cameraIndex].sensorOrientation;
+      if (rotation % 360 != 0) {
+        image = img.copyRotate(image, angle: rotation);
+      }
+      // Every frame: full-image detection + 3-gamma logit average + soft prior.
+      var result = await _engine.identifyImage(
+        image,
+        maxSide: 1280,
+        classifyFullFrameFallback: false,
+        cascade: DetectionCascade.fullImageOnly,
+      );
+      var stage = result.detectionStage;
+      if (!result.detected) {
+        _consecutiveMisses++;
+        if (_consecutiveMisses >= extrasAfterMisses) {
+          // Several frames in a row without a bird: try the padded and tiled
+          // stages (small or edge-filling birds) on this frame.
+          final extra = await _engine.identifyImage(
+            image,
+            maxSide: 1280,
+            classifyFullFrameFallback: false,
+            cascade: DetectionCascade.extrasOnly,
+          );
+          if (extra.detected) {
+            result = extra;
+            stage = extra.detectionStage;
+            // Stay in extras mode while the full-image stage keeps missing,
+            // so a small bird found by tiling does not flicker off again.
+          } else {
+            stage = 'extras_none';
+          }
+        }
+      } else {
+        _consecutiveMisses = 0;
+      }
+      sw.stop();
+      if (!mounted) return;
+      setState(() {
+        _detections = result.detections;
+        _analyzedSize = Size(image!.width.toDouble(), image.height.toDouble());
+        _lastMs = sw.elapsedMicroseconds / 1000.0;
+        _lastStage = stage;
+        _lastBoxes = result.detections.length;
+        _frames++;
+        _avgMs = _avgMs + (_lastMs - _avgMs) / _frames;
+      });
+    } catch (e) {
+      debugPrint('[LiveCamera] frame failed: $e');
+    }
+  }
+
+  Future<void> _saveSighting() async {
+    final c = _camera;
+    if (c == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _savedMessage = null;
+    });
+    try {
+      final shot = await c.takePicture();
+      final bytes = await shot.readAsBytes();
+      final result = await _engine.identify(bytes);
+      final dir = await getApplicationDocumentsDirectory();
+      final outDir = Directory('${dir.path}/live_sightings');
+      await outDir.create(recursive: true);
+      final stamp = DateTime.now();
+      final name =
+          'live_${stamp.year}${_two(stamp.month)}${_two(stamp.day)}_${_two(stamp.hour)}${_two(stamp.minute)}${_two(stamp.second)}.jpg';
+      final path = '${outDir.path}/$name';
+      await File(path).writeAsBytes(bytes, flush: true);
+      final record = BatchIdController.recordFromImageResult(
+        result,
+        id: generateUuidV4(),
+        sourcePath: path,
+        sourceName: name,
+        analyzedAt: stamp,
+        captureTime: stamp,
+      );
+      final store = await BatchStore.open();
+      await store.addAll([record]);
+      final reason = record.unidentifiedReason(widget.threshold);
+      final hit = record.displayHit(widget.threshold);
+      final msg = reason == null
+          ? '已保存：${hit?.displayName ?? ''}'
+          : '已保存到未识别（${reason.labelZh}）';
+      if (mounted) setState(() => _savedMessage = msg);
+    } catch (e) {
+      if (mounted) setState(() => _savedMessage = '保存失败：$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  static String _stageLabel(String stage) {
+    switch (stage) {
+      case 'p1_full':
+        return '全图';
+      case 'p2_pad':
+        return '灰边兜底';
+      case 'p3_2x2':
+        return '2×2 分块';
+      case 'p4_3x3':
+        return '3×3 分块';
+      case 'extras_none':
+        return '全图+兜底+分块均未检出';
+      case 'none':
+        return '全图未检出';
+      default:
+        return stage;
+    }
+  }
+
+  static String _two(int v) => v.toString().padLeft(2, '0');
+
+  Future<void> _initRegion() async {
+    final mode = widget.regionMode;
+    if (mode == RegionFilterMode.off) {
+      if (mounted) {
+        setState(() {
+          _regionLabel = '地区筛选：关';
+        });
+      }
+      _engine.allowedClasses = null;
+      return;
+    }
+    double? lat;
+    double? lng;
+    String label;
+    if (mode == RegionFilterMode.preset) {
+      final p = kRegionPresets.firstWhere(
+        (e) => e.id == widget.regionPresetId,
+        orElse: () => kRegionPresets.first,
+      );
+      lat = p.latitude;
+      lng = p.longitude;
+      label = p.labelZh;
+    } else if (mode == RegionFilterMode.manual) {
+      lat = widget.manualLat;
+      lng = widget.manualLng;
+      label = '手动';
+    } else {
+      final prefs = await SharedPreferences.getInstance();
+      final useGps = prefs.getBool('use_gps') ?? true;
+      if (!useGps) {
+        lat = prefs.getDouble('manual_latitude');
+        lng = prefs.getDouble('manual_longitude');
+      } else {
+        lat = widget.manualLat;
+        lng = widget.manualLng;
+      }
+      label = '跟随设置';
+    }
+    if (lat == null || lng == null) {
+      if (mounted) {
+        setState(() {
+          _regionLabel = '地区：未设坐标';
+        });
+      }
+      _engine.allowedClasses = null;
+      return;
+    }
+    try {
+      final classes = await _regionDb.classesAt(lat, lng);
+      _engine.allowedClasses = classes;
+      if (mounted) {
+        setState(() {
+          _regionLabel = '地区：' + label + '（' + classes.length.toString() + '种）';
+        });
+      }
+    } catch (e) {
+      debugPrint('[LiveCamera] region load failed: ' + e.toString());
+      _engine.allowedClasses = null;
+    }
+  }
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _recordTicker?.cancel();
+    final c = _camera;
+    _camera = null;
+    if (c != null) {
+      if (c.value.isRecordingVideo) {
+        // Finalize the recording, then keep the file.
+        c.stopVideoRecording().then((file) async {
+          try {
+            final dir = await _recordingsDir();
+            final name = _recordingName(DateTime.now());
+            await File(file.path).copy('${dir.path}/$name');
+          } catch (_) {}
+        }).catchError((_) {}).whenComplete(c.dispose);
+      } else {
+        c.stopImageStream().catchError((_) {}).whenComplete(c.dispose);
+      }
+    }
+    _engine.dispose();
+    _regionDb.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = _camera;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: Text('实时取景 · ' + _regionLabel),
+        actions: [
+          IconButton(
+            tooltip: '录制的视频',
+            onPressed: _recording ? null : _showRecordings,
+            icon: const Icon(Icons.video_library_outlined),
+          ),
+          const DetectionLabelStyleToggleButton(onDark: true),
+          if (_cameras.length > 1)
+            IconButton(
+              tooltip: '切换摄像头',
+              onPressed: _switchCamera,
+              icon: const Icon(Icons.cameraswitch_outlined),
+            ),
+        ],
+      ),
+      body: _error != null
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(
+                  '无法打开摄像头：$_error\n请在系统设置中允许相机权限。',
+                  style: const TextStyle(color: Colors.white),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            )
+          : (_initializing || c == null || !c.value.isInitialized)
+              ? const Center(child: CircularProgressIndicator())
+              : _buildPreview(c),
+      floatingActionButton: (_camera == null)
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: (_saving || _recording || _recordBusy)
+                  ? null
+                  : _saveSighting,
+              icon: _saving
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.save_alt),
+              label: const Text('保存到批量记录'),
+            ),
+    );
+  }
+
+  Widget _buildPreview(CameraController c) {
+    // Preview size is in landscape sensor coordinates.
+    final preview = c.value.previewSize;
+    final portrait = MediaQuery.of(context).orientation == Orientation.portrait;
+    final aspect = preview == null
+        ? c.value.aspectRatio
+        : (portrait
+            ? preview.height / preview.width
+            : preview.width / preview.height);
+    // No confidence cutoff: every detected box is shown with its top-3.
+    final summary = _detections.isEmpty
+        ? '未检测到鸟'
+        : _detections.map((d) {
+            final top3 = d.hits
+                .take(3)
+                .map((h) =>
+                    '${h.displayName} ${(h.confidence * 100).toStringAsFixed(0)}%')
+                .join(' / ');
+            return top3.isEmpty ? '鸟' : top3;
+          }).join('\n');
+    final fps = _avgMs > 0 ? 1000.0 / _avgMs : 0.0;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onScaleStart: _onScaleStart,
+      onScaleUpdate: _onScaleUpdate,
+      child: Stack(
+      fit: StackFit.expand,
+      children: [
+        Center(
+          child: AspectRatio(
+            aspectRatio: aspect,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                CameraPreview(c),
+                CustomPaint(
+                  painter: DetectionBoxPainter(
+                    detections: _detections,
+                    threshold: 0.0,
+                    style: ref.watch(detectionLabelStyleProvider),
+                    strokeWidth: 3.0,
+                    fontSize: 21.0,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        Positioned(
+          left: 12,
+          right: 12,
+          top: 12,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.black54,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              '$summary\n'
+              '本帧 ${_lastMs.toStringAsFixed(0)} ms · 平均 ${_avgMs.toStringAsFixed(0)} ms'
+              ' · 约 ${fps.toStringAsFixed(1)} 帧/秒\n'
+              '检测阶段：${_stageLabel(_lastStage)} · 框 $_lastBoxes'
+              '${_analyzedSize == null ? '' : ' · ${_analyzedSize!.width.toInt()}×${_analyzedSize!.height.toInt()}'}',
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        ),
+        // Zoom indicator.
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 112,
+          child: Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Text(
+                '${_zoom.toStringAsFixed(1)}×',
+                style: const TextStyle(color: Colors.white, fontSize: 16),
+              ),
+            ),
+          ),
+        ),
+        // Recording indicator.
+        if (_recording)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            child: IgnorePointer(
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.redAccent, width: 4),
+                ),
+              ),
+            ),
+          ),
+        if (_recording)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 150,
+            child: Center(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade700,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.fiber_manual_record,
+                        color: Colors.white, size: 16),
+                    const SizedBox(width: 6),
+                    Text(
+                      '录制中 ${_recordElapsed()}  再按方块按钮停止',
+                      style: const TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.bold),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        // Record / stop button, bottom centre like the phone camera.
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 20,
+          child: Center(
+            child: Semantics(
+              button: true,
+              label: _recording ? '停止录制' : '开始录制',
+              child: GestureDetector(
+                onTap: _recordBusy ? null : _toggleRecording,
+                child: Container(
+                  width: 76,
+                  height: 76,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 4),
+                    color: Colors.black26,
+                  ),
+                  child: Center(
+                    child: _recordBusy
+                        ? const SizedBox(
+                            width: 28,
+                            height: 28,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 3, color: Colors.white),
+                          )
+                        : AnimatedContainer(
+                            duration: const Duration(milliseconds: 200),
+                            width: _recording ? 32 : 60,
+                            height: _recording ? 32 : 60,
+                            decoration: BoxDecoration(
+                              color: Colors.red,
+                              borderRadius:
+                                  BorderRadius.circular(_recording ? 6 : 30),
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (_savedMessage != null)
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: 190,
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              color: Colors.black54,
+              child: Text(_savedMessage!,
+                  style: const TextStyle(color: Colors.white),
+                  textAlign: TextAlign.center),
+            ),
+          ),
+      ],
+      ),
+    );
+  }
+}
+
+/// Opens [LiveCameraScreen] directly from the home screen, using the same
+/// confidence threshold and region settings saved by batch analysis.
+class LiveCameraFromSettingsScreen extends StatefulWidget {
+  const LiveCameraFromSettingsScreen({super.key});
+
+  @override
+  State<LiveCameraFromSettingsScreen> createState() =>
+      _LiveCameraFromSettingsScreenState();
+}
+
+class _LiveCameraFromSettingsScreenState
+    extends State<LiveCameraFromSettingsScreen> {
+  late final Future<Widget> _screen = _load();
+
+  Future<Widget> _load() async {
+    var threshold = 0.5;
+    var mode = RegionFilterMode.off;
+    var preset = 'hongkong';
+    double? lat;
+    double? lng;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getDouble('batch_id_confidence_threshold');
+      if (v != null) threshold = v.clamp(0.0, 1.0).toDouble();
+      final m = prefs.getString('batch_id_region_mode');
+      if (m != null) {
+        mode = RegionFilterMode.values.firstWhere(
+          (e) => e.name == m,
+          orElse: () => RegionFilterMode.off,
+        );
+      }
+      preset = prefs.getString('batch_id_region_preset') ?? preset;
+      lat = prefs.getDouble('batch_id_region_lat');
+      lng = prefs.getDouble('batch_id_region_lng');
+    } catch (_) {}
+    return LiveCameraScreen(
+      threshold: threshold,
+      regionMode: mode,
+      regionPresetId: preset,
+      manualLat: lat,
+      manualLng: lng,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Widget>(
+      future: _screen,
+      builder: (context, snap) {
+        final w = snap.data;
+        if (w != null) return w;
+        return const Scaffold(
+          backgroundColor: Colors.black,
+          body: Center(child: CircularProgressIndicator()),
+        );
+      },
+    );
+  }
+}
+
+/// Converts a YUV_420_888 camera frame to an RGB image (handles row and pixel
+/// strides of planar and semi-planar layouts).
+img.Image? yuv420ToImage(CameraImage frame) {
+  if (frame.planes.isEmpty) return null;
+  final w = frame.width;
+  final h = frame.height;
+  final out = img.Image(width: w, height: h);
+  final yPlane = frame.planes[0];
+  final Uint8List yBytes = yPlane.bytes;
+  final int yRow = yPlane.bytesPerRow;
+  if (frame.planes.length < 3) {
+    // Grayscale fallback.
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final v = yBytes[y * yRow + x];
+        out.setPixelRgb(x, y, v, v, v);
+      }
+    }
+    return out;
+  }
+  final uPlane = frame.planes[1];
+  final vPlane = frame.planes[2];
+  final Uint8List uBytes = uPlane.bytes;
+  final Uint8List vBytes = vPlane.bytes;
+  final int uvRow = uPlane.bytesPerRow;
+  final int uvPix = uPlane.bytesPerPixel ?? 1;
+  final int vRow = vPlane.bytesPerRow;
+  final int vPix = vPlane.bytesPerPixel ?? 1;
+  for (var y = 0; y < h; y++) {
+    final uvY = y >> 1;
+    for (var x = 0; x < w; x++) {
+      final uvX = x >> 1;
+      final yp = yBytes[y * yRow + x];
+      final ui = uvY * uvRow + uvX * uvPix;
+      final vi = uvY * vRow + uvX * vPix;
+      final up = ui < uBytes.length ? uBytes[ui] : 128;
+      final vp = vi < vBytes.length ? vBytes[vi] : 128;
+      final c = yp - 16;
+      final d = up - 128;
+      final e = vp - 128;
+      var r = (298 * c + 409 * e + 128) >> 8;
+      var g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+      var b = (298 * c + 516 * d + 128) >> 8;
+      r = r.clamp(0, 255);
+      g = g.clamp(0, 255);
+      b = b.clamp(0, 255);
+      out.setPixelRgb(x, y, r, g, b);
+    }
+  }
+  return out;
+}

@@ -45,6 +45,7 @@ import '../../core/services/location_service.dart';
 import '../audio/ring_buffer.dart';
 import '../announcements/announcements_controller.dart'
     show AnnouncementDetection;
+import '../batch_id/shared_region.dart';
 import '../inference/advanced_pooling_params.dart';
 import '../inference/detection_accumulator.dart';
 import '../inference/detection_clip_writer.dart';
@@ -156,6 +157,9 @@ class LiveController {
   /// removed regardless of the active [_filterMode].  This ensures the live
   /// screen only shows species both models know about.
   Set<String>? _geoModelSpeciesNames;
+
+  /// Scientific names boosted by the shared region setting (soft prior).
+  Set<String>? _regionBoostNames;
 
   /// Active species filter mode for the current session.
   SpeciesFilterMode _filterMode = SpeciesFilterMode.off;
@@ -529,6 +533,9 @@ class LiveController {
       MemoryMonitor.logOnce(tag: 'session-start');
     }
 
+    // Shared region setting: soft boost for regional species (never removes).
+    _regionBoostNames = await RegionSoundPrior.loadForSavedRegion();
+
     // Store geo-filter state for this session.
     _geoScores = geoScores;
     _geoThreshold = geoThreshold;
@@ -866,15 +873,18 @@ class LiveController {
         _geoModelSpeciesNames,
       );
 
+      // Shared region soft boost: raise regional species, drop nothing.
+      final regionDetections = applyRegionBoost(filteredDetections, _regionBoostNames);
+
       // Update the live detection list (replaced each cycle, like the PWA).
       // Each species appears at most once with its current score.
       _currentLiveDetections = [
-        for (final d in filteredDetections) DetectionRecord.fromDetection(d),
+        for (final d in regionDetections) DetectionRecord.fromDetection(d),
       ];
 
       if (_session != null && _accumulator != null) {
         final cycle = _accumulator!.processCycle(
-          detections: filteredDetections,
+          detections: regionDetections,
           windowEnd: audioReadAt,
           createRecord: _fixedLocationForDetections
               ? (detection, timestamp) => DetectionRecord(
@@ -1007,4 +1017,23 @@ class LiveController {
   void _notifyListeners() {
     onStateChanged?.call();
   }
+}
+
+
+/// Returns [detections] with confidences of species in [names] raised by the
+/// shared-region soft prior, re-sorted by confidence. Nothing is removed.
+List<Detection> applyRegionBoost(List<Detection> detections, Set<String>? names) {
+  if (names == null || names.isEmpty || detections.isEmpty) return detections;
+  final out = [
+    for (final d in detections)
+      if (!d.species.isSoundClass && names.contains(d.species.scientificName))
+        Detection(
+          species: d.species,
+          confidence: RegionSoundPrior.boost(d.confidence),
+          timestamp: d.timestamp,
+        )
+      else
+        d,
+  ]..sort((a, b) => b.confidence.compareTo(a.confidence));
+  return out;
 }

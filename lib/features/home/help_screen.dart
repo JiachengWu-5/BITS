@@ -11,6 +11,7 @@ import '../../shared/utils/app_icons.dart';
 import '../../shared/utils/session_type_visuals.dart';
 import '../../shared/widgets/content_width_constraint.dart';
 import '../live/live_session.dart';
+import '../about/about_screen.dart';
 
 /// Quick reference with visible summaries and optional workflow details.
 class HelpScreen extends StatefulWidget {
@@ -361,6 +362,25 @@ class _HelpScreenState extends State<HelpScreen> {
                     _HelpText(l10n.helpTipReview),
                     const _GuideLink(page: 'session-review/'),
                   ],
+                ),
+                // About, merged into Help so the home footer needs only
+                // four buttons. Opens the full About screen.
+                const SizedBox(height: 28),
+                _HelpSurface(
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    leading: const Icon(AppIcons.infoOutline, size: 24),
+                    title: Text(l10n.about),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const AboutScreen(),
+                      ),
+                    ),
+                  ),
                 ),
                 _Heading(key: _sections[4], title: headings[4], section: true),
                 _HelpSurface(

@@ -11,6 +11,7 @@
 // Used in both the Explore screen and the live detection list.
 // =============================================================================
 
+import '../../../shared/widgets/species_thumbnail_image.dart';
 import 'package:flutter/material.dart';
 import 'package:birdnet_live/l10n/app_localizations.dart';
 
@@ -344,21 +345,12 @@ class _SpeciesImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final path = assetImagePath ?? 'assets/images/dummy_species.png';
-
-    return Image.asset(
-      path,
+    return SpeciesThumbnailImage(
+      assetImagePath: assetImagePath,
       fit: BoxFit.cover,
       cacheWidth: 360,
       cacheHeight: 240,
       filterQuality: FilterQuality.low,
-      errorBuilder: (a, b, c) => Image.asset(
-        'assets/images/dummy_species.png',
-        fit: BoxFit.cover,
-        cacheWidth: 360,
-        cacheHeight: 240,
-        filterQuality: FilterQuality.low,
-      ),
     );
   }
 }

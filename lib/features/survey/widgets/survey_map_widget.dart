@@ -9,6 +9,7 @@
 // Privacy: Requires map tile consent (checked via SharedPreferences).
 // =============================================================================
 
+import '../../../shared/widgets/species_thumbnail_image.dart';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -889,10 +890,10 @@ class _SpeciesMarker extends ConsumerWidget {
             0,
           ]);
 
-    Widget image = Image.asset(
-      path,
+    Widget image = SpeciesThumbnailImage(
+      assetImagePath: path,
       fit: BoxFit.cover,
-      errorBuilder: (a, b, c) => Container(
+      fallbackBuilder: (_) => Container(
         color: borderColor.withAlpha(60),
         child: Icon(
           AppIcons.brokenImage,

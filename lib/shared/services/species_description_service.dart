@@ -23,6 +23,7 @@
 // Built by `tools/build_species_bundle.py` from the taxonomy JSON.
 // =============================================================================
 
+import 'field_guide_service.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -77,7 +78,6 @@ class SpeciesDescriptionService {
   /// bare language code, so an exact-tag lookup misses the asset entirely and
   /// silently drops the user back to English. Try the exact tag, then the
   /// language subtag, then `en`.
-  @visibleForTesting
   static String resolveBundleLocale(String locale) {
     final normalized = locale.trim().replaceAll('_', '-');
     if (normalized.isEmpty) return 'en';
@@ -88,6 +88,12 @@ class SpeciesDescriptionService {
       if (availableLocales.contains(base)) return base;
     }
     return 'en';
+  }
+
+  /// Clear in-memory cached descriptions so newly downloaded or deleted
+  /// offline field-guide data takes effect immediately.
+  void clearCache() {
+    _cache.clear();
   }
 
   /// Get the description for [scientificName] in [locale].
@@ -118,12 +124,24 @@ class SpeciesDescriptionService {
 
   Future<void> _parseLocale(String locale) async {
     try {
-      final bytes = await rootBundle.load(
-        'assets/species_data/descriptions_$locale.json.gz',
+      Uint8List rawBytes;
+      final localFile = FieldGuideService.instance.resolveLocalDescriptionFile(
+        locale,
       );
+      if (localFile != null) {
+        rawBytes = await localFile.readAsBytes();
+      } else {
+        final bytes = await rootBundle.load(
+          'assets/species_data/descriptions_$locale.json.gz',
+        );
+        rawBytes = bytes.buffer.asUint8List(
+          bytes.offsetInBytes,
+          bytes.lengthInBytes,
+        );
+      }
       _cache[locale] = await compute(
         parseSpeciesDescriptions,
-        bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+        rawBytes,
         debugLabel: 'species-descriptions-$locale',
       );
       debugPrint(
