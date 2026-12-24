@@ -7,6 +7,7 @@ import 'package:birdnet_live/features/batch_id/batch_id_screen.dart';
 import 'package:birdnet_live/features/batch_id/batch_record.dart';
 import 'package:birdnet_live/shared/providers/app_providers.dart';
 import 'package:birdnet_live/shared/providers/detection_label_style_provider.dart';
+import 'package:birdnet_live/shared/widgets/detection_label_style_toggle.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -133,6 +134,17 @@ void main() {
     expect(find.byType(PhotoWithBoxes), findsWidgets);
     expect(
       find.byKey(const Key('annotated-photo-fullscreen-close')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const Key('annotated-photo-fullscreen-save')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(AnnotatedPhotoFullscreenScreen),
+        matching: find.byType(DetectionLabelStyleToggleButton),
+      ),
       findsOneWidget,
     );
 
@@ -344,4 +356,150 @@ void main() {
     expect(find.text('保存带标注的图片到本地'), findsOneWidget);
     expect(find.byType(BatchDetailScreen), findsNothing);
   });
+
+  testWidgets(
+    'long-pressing the fullscreen photo offers save and does not close',
+    (tester) async {
+      late Directory dir;
+      late File photo;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('bits_fs_full_press_');
+        photo = File('${dir.path}/bird.jpg')..writeAsBytesSync(_solidJpeg());
+      });
+      addTearDown(() => dir.delete(recursive: true));
+
+      await _pumpDetail(
+        tester,
+        record: _photoRecord(path: photo.path, name: 'bird.jpg'),
+      );
+      await tester.tap(find.byKey(const Key('batch-detail-annotated-photo')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+
+      await tester.longPress(
+        find.byKey(const Key('annotated-photo-fullscreen-photo')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.text('保存带标注的图片到本地'), findsOneWidget);
+      expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+
+      await tester.tap(find.text('保存带标注的图片到本地'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('保存标注图'), findsWidgets);
+      expect(find.text('隐藏置信度'), findsOneWidget);
+      expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+    },
+  );
+
+  testWidgets('fullscreen save control opens the hide-confidence dialog', (
+    tester,
+  ) async {
+    late Directory dir;
+    late File photo;
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('bits_fs_save_btn_');
+      photo = File('${dir.path}/bird.jpg')..writeAsBytesSync(_solidJpeg());
+    });
+    addTearDown(() => dir.delete(recursive: true));
+
+    await _pumpDetail(
+      tester,
+      record: _photoRecord(path: photo.path, name: 'bird.jpg'),
+    );
+    await tester.tap(find.byKey(const Key('batch-detail-annotated-photo')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('annotated-photo-fullscreen-save')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('保存标注图'), findsOneWidget);
+    expect(find.text('隐藏置信度'), findsOneWidget);
+    expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+  });
+
+  testWidgets('fullscreen style toggle switches the overlay to 雷霆大字', (
+    tester,
+  ) async {
+    late Directory dir;
+    late File photo;
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('bits_fs_toggle_');
+      photo = File('${dir.path}/bird.jpg')..writeAsBytesSync(_solidJpeg());
+    });
+    addTearDown(() => dir.delete(recursive: true));
+
+    await _pumpDetail(
+      tester,
+      record: _photoRecord(path: photo.path, name: 'bird.jpg'),
+    );
+    await tester.tap(find.byKey(const Key('batch-detail-annotated-photo')));
+    await tester.pumpAndSettle();
+    await _waitForOverlay(tester);
+
+    final toggle = find.descendant(
+      of: find.byType(AnnotatedPhotoFullscreenScreen),
+      matching: find.byType(DetectionLabelStyleToggleButton),
+    );
+    expect(toggle, findsOneWidget);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await _waitForOverlay(tester);
+
+    expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+    final painters = tester
+        .widgetList<CustomPaint>(
+          find.descendant(
+            of: find.byType(AnnotatedPhotoFullscreenScreen),
+            matching: find.byType(CustomPaint),
+          ),
+        )
+        .map((w) => w.painter)
+        .whereType<DetectionBoxPainter>();
+    expect(painters, isNotEmpty);
+    expect(
+      painters.every((p) => p.style == DetectionLabelStyle.endfield),
+      isTrue,
+    );
+  });
+
+  testWidgets(
+    'fullscreen does not offer save when the photo has no detection boxes',
+    (tester) async {
+      late Directory dir;
+      late File photo;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('bits_fs_nobox_');
+        photo = File('${dir.path}/bird.jpg')..writeAsBytesSync(_solidJpeg());
+      });
+      addTearDown(() => dir.delete(recursive: true));
+
+      await _pumpDetail(
+        tester,
+        record: _photoRecord(
+          path: photo.path,
+          name: 'bird.jpg',
+          detections: const [],
+        ),
+      );
+      await tester.tap(find.byKey(const Key('batch-detail-annotated-photo')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+      expect(
+        find.byKey(const Key('annotated-photo-fullscreen-save')),
+        findsNothing,
+      );
+
+      await tester.longPress(
+        find.byKey(const Key('annotated-photo-fullscreen-photo')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.text('保存带标注的图片到本地'), findsNothing);
+      expect(find.byType(AnnotatedPhotoFullscreenScreen), findsOneWidget);
+    },
+  );
 }
