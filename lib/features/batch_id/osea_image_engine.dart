@@ -138,7 +138,7 @@ class OseaImageEngine {
   Set<int>? allowedClasses;
 
   /// Optional continuous per-class logit bonuses (e.g. from
-  /// BirdNET+ Geomodel V4.0 spatiotemporal scores). When non-empty, takes
+  /// BirdNET+ Geomodel V4.1 spatiotemporal scores). When non-empty, takes
   /// precedence over binary [allowedClasses] + [regionPriorBonus].
   Map<int, double>? classPriorBonuses;
 

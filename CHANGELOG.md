@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The spatiotemporal prior now uses BirdNET+ Geomodel V4.1. The app still detects the same 10,223 species, and taxonomy stays at v0.5-Nov2026. Location scores change, so Explore lists and identification ranking can differ from V4.0.
 - Android: BirdNET Live is no longer part of Android's cloud backup.
 - The HTML report no longer contacts any server when it is opened. It asks before loading species photos and the map, and can remember the answer for later reports.
 - Place-name and weather lookups now send coordinates rounded to about 1 km instead of the exact position, and the HTML report checks the integrity of the map library it loads.

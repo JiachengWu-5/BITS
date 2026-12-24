@@ -1,5 +1,5 @@
 // Spatiotemporal prior for visual bird identification backed by the bundled
-// BirdNET+ Geomodel V4.0 ONNX model (latitude, longitude, week-of-year).
+// BirdNET+ Geomodel V4.1 ONNX model (latitude, longitude, week-of-year).
 //
 // Runs once per (lat, lng, week) cell and caches the resulting per-class logit
 // bonuses so live camera frames pay zero per-frame geo-inference overhead.

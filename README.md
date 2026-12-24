@@ -82,7 +82,7 @@ YOLOv10n 只用于第 2 阶段的兜底，不用于分块检测。
 ### 地区与时空先验
 
 - 照片识别和声音识别**共用一个地区与先验设置**（“地区与先验设置”）。位置来源可以选**关闭（全球候选）**、**手动坐标**或**跟随应用位置设置**；先验类型可以选**时空先验（地点 + 季节）**或**地区先验（全年分布）**。没有保存过设置时，默认是“跟随应用位置设置”加“时空先验”。
-- 先验来自随应用打包的 **BirdNET+ Geomodel V4.0**。它根据经纬度和一年中的周数（1–48 周）给出各物种的出现分数。
+- 先验来自随应用打包的 **BirdNET+ Geomodel V4.1**。它根据经纬度和一年中的周数（1–48 周）给出各物种的出现分数。
   - **时空先验**：用所选地点和周数计算。
   - **地区先验（全年分布）**：在所选地点分别计算第 6、18、30、42 周，每个物种取四季中的最高分。
 - 先验只是**软加权**：在该地点（和季节）越常见的鸟种，识别分数提高得越多，加分随 Geomodel 分数连续变化；其他鸟种不会被删除，只是相对排后。
@@ -188,7 +188,7 @@ flutter test
 BITS 在设备本地运行，模型随应用一起打包：
 
 - `assets/models/BirdNET+_V3.0_Global_10K_FP16_BNL.onnx`：BirdNET+ 声音分类模型（Git LFS）
-- `assets/models/BirdNET+_Geomodel_V4.0_Global_10K_INT8_BNL.onnx`：BirdNET+ 地理位置物种模型（Git LFS）
+- `assets/models/BirdNET+_Geomodel_V4.1_Global_10K_INT8_BNL.onnx`：BirdNET+ 地理位置物种模型（Git LFS）
 - `assets/models/osea/ssd_mobilenet.onnx`：照片中鸟的检测模型（主检测器）
 - `assets/models/osea/yolov10n.onnx`：YOLOv10n 鸟类检测模型，用于灰边阶段的兜底检测
 - `assets/models/osea/bird_model.onnx`：OSEA 鸟种分类模型
