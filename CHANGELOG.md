@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tapping the annotated photo on a batch photo detail page opens it fullscreen. The overlay keeps the current label style, including 雷霆大字. Pinch to zoom and pan; close with the close button, the system back button, or a tap while the photo is not zoomed. If the source file is missing, fullscreen is not offered. Tapping a result in the list still opens the detail page, and long-press still offers saving the annotated image.
 - Annotated identification photos can be saved to the phone gallery (`Pictures/BITS`). Export uses the current label style, including 雷霆大字, and can hide confidence percentages. Long-pressing a photo result or the annotated detail image offers **保存带标注的图片到本地**.
 - Batch photo details and region settings can fill latitude and longitude with **使用当前位置**, an offline place list, or the map picker. Manual coordinate entry remains.
 - Before batch identification or live camera identification starts, the app asks whether to allow querying the phone's current time and location. If allowed, the default spatiotemporal prior uses that time and location unless a photo has its own EXIF time or GPS, or the user assigned a location or week. If declined, the phone location is not queried and photos without GPS keep no location prior.
