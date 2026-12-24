@@ -166,8 +166,7 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                         key: const Key('batch-detail-annotated-photo'),
                         onTap: () => openAnnotatedPhotoFullscreen(
                           context,
-                          path: r.sourcePath,
-                          detections: r.detections,
+                          record: r,
                           threshold: 0.0,
                         ),
                         onLongPress: canExportAnnotatedPhoto(r)
