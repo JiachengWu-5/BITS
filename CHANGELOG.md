@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- Batch photo details and region settings can fill latitude and longitude with **使用当前位置**, an offline place list, or the map picker. Manual coordinate entry remains.
+- Before batch identification or live camera identification starts, the app asks whether to allow querying the phone's current time and location. If allowed, the default spatiotemporal prior uses that time and location unless a photo has its own EXIF time or GPS, or the user assigned a location or week. If declined, the phone location is not queried and photos without GPS keep no location prior.
+
 ### Changed
 
 - Android: BirdNET Live is no longer part of Android's cloud backup.

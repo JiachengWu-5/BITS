@@ -18,6 +18,7 @@ import '../inference/post_processor.dart';
 import '../recording/audio_decoder.dart';
 import '../recording/native_audio_decoder.dart';
 import 'batch_media_meta.dart';
+import 'batch_photo_location.dart';
 import 'batch_record.dart';
 import 'batch_store.dart';
 import 'osea_image_engine.dart';
@@ -71,9 +72,10 @@ class BatchIdController extends ChangeNotifier {
 
   /// Active region filter mode and prior type for batch identification.
   ///
-  /// Batch photos always prefer EXIF GPS when available; when a photo has no
-  /// GPS, no location prior is applied unless the user specifies one for that
-  /// photo via [reanalyzePhoto].
+  /// Default prior type is spatiotemporal (location + week). Batch photos
+  /// prefer a per-photo assigned location, then EXIF GPS, then shared manual
+  /// coordinates. Phone location is used only after the user allows this
+  /// run's time-and-location query.
   RegionFilterMode regionMode = RegionFilterMode.followSettings;
   GeoPriorType priorType = GeoPriorType.spatiotemporal;
   double? manualRegionLat;
@@ -83,6 +85,27 @@ class BatchIdController extends ChangeNotifier {
   /// Optional override from the app Location setting (followSettings mode).
   double? settingsLat;
   double? settingsLng;
+  /// Phone location for this run, set only after the user allows the query.
+  double? runLat;
+  double? runLng;
+  /// Phone time for this run, set only after the user allows the query.
+  DateTime? runTime;
+
+  void clearRunPhoneQuery() {
+    runLat = null;
+    runLng = null;
+    runTime = null;
+  }
+
+  void applyRunPhoneQuery({
+    required DateTime queriedAt,
+    double? latitude,
+    double? longitude,
+  }) {
+    runTime = queriedAt;
+    runLat = latitude;
+    runLng = longitude;
+  }
 
   Future<void> ensureStore() async {
     store ??= await BatchStore.open();
@@ -206,7 +229,8 @@ class BatchIdController extends ChangeNotifier {
   /// - [regionMode] == [RegionFilterMode.off]: returns null.
   /// - [exifLat]/[exifLng]: photo EXIF GPS location.
   /// - [regionMode] == [RegionFilterMode.manual] with manual lat/lng: user-entered location.
-  /// - Otherwise (no GPS and no manual/override location): returns null.
+  /// - [runLat]/[runLng]: phone location after the user allowed this run's query.
+  /// - Otherwise (no GPS and no manual/override/run location): returns null.
   Future<
       ({
         double lat,
@@ -217,6 +241,7 @@ class BatchIdController extends ChangeNotifier {
     double? exifLat,
     double? exifLng,
     DateTime? captureTime,
+    bool captureTimeFromExif = false,
     double? overrideLat,
     double? overrideLng,
     int? overrideWeek,
@@ -224,41 +249,36 @@ class BatchIdController extends ChangeNotifier {
     bool forceNoPrior = false,
   }) async {
     if (forceNoPrior) return null;
-    final double lat;
-    final double lng;
-    final String sourceLabel;
+    final resolved = resolveBatchPhotoLocation(
+      regionMode: regionMode,
+      overrideLat: overrideLat,
+      overrideLng: overrideLng,
+      exifLat: exifLat,
+      exifLng: exifLng,
+      manualLat: manualRegionLat,
+      manualLng: manualRegionLng,
+      runLat: runLat,
+      runLng: runLng,
+    );
+    if (resolved == null) return null;
+    final lat = resolved.latitude;
+    final lng = resolved.longitude;
+    final sourceLabel = resolved.sourceLabel;
     final effectiveType = overridePriorType ?? priorType;
-    // Per-photo override wins; otherwise keep the photo's own EXIF capture
-    // date instead of letting a shared manual week overwrite it.
+    // Per-photo week wins; otherwise keep the photo's own capture date
+    // instead of letting a shared manual week overwrite it.
     final int? effectiveWeekOverride =
         overrideWeek ?? (captureTime != null ? null : manualRegionWeek);
-    final mLat = manualRegionLat;
-    final mLng = manualRegionLng;
-
-    if (overrideLat != null && overrideLng != null) {
-      lat = overrideLat;
-      lng = overrideLng;
-      sourceLabel = '单张指定';
-    } else if (regionMode == RegionFilterMode.off) {
-      return null;
-    } else if (exifLat != null && exifLng != null) {
-      lat = exifLat;
-      lng = exifLng;
-      sourceLabel = '照片GPS';
-    } else if (regionMode == RegionFilterMode.manual &&
-        mLat != null &&
-        mLng != null) {
-      lat = mLat;
-      lng = mLng;
-      sourceLabel = '手动';
-    } else {
-      return null;
-    }
+    final priorDateTime = resolveBatchPriorDateTime(
+      captureTime: captureTime,
+      captureTimeFromExif: captureTimeFromExif,
+      runTime: runTime,
+    );
 
     final bonuses = await _geoPrior?.bonusesFor(
       lat: lat,
       lng: lng,
-      dateTime: captureTime ?? DateTime.now(),
+      dateTime: priorDateTime,
       priorType: effectiveType,
       weekOverride: effectiveWeekOverride,
     );
@@ -329,6 +349,7 @@ class BatchIdController extends ChangeNotifier {
           exifLat: meta.latitude,
           exifLng: meta.longitude,
           captureTime: meta.captureTime,
+          captureTimeFromExif: meta.captureTimeFromExif,
           overrideLat: overrideLat,
           overrideLng: overrideLng,
           overrideWeek: overrideWeek,
@@ -521,9 +542,21 @@ class BatchIdController extends ChangeNotifier {
           priorType: effectiveType,
         );
       } else if (regionMode != RegionFilterMode.off) {
-        regionNames = await RegionSoundPrior.loadForSavedRegion();
-        if (regionNames != null) {
-          usedLabel = '跟随设置（$typeLabel$weekLabel）';
+        if (runLat != null && runLng != null) {
+          usedLat = runLat;
+          usedLng = runLng;
+          usedLabel = '当前位置（$typeLabel$weekLabel）';
+          regionNames = await RegionSoundPrior.loadForLocation(
+            lat: runLat!,
+            lng: runLng!,
+            week: overrideWeek,
+            priorType: effectiveType,
+          );
+        } else {
+          regionNames = await RegionSoundPrior.loadForSavedRegion();
+          if (regionNames != null) {
+            usedLabel = '跟随设置（$typeLabel$weekLabel）';
+          }
         }
       }
     }

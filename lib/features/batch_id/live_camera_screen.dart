@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -23,6 +22,7 @@ import 'live_detection_scheduler.dart';
 import 'live_frame_preprocessor.dart';
 import 'live_recording_labeler.dart';
 import 'osea_image_engine.dart';
+import 'phone_query.dart';
 import 'region_distribution.dart';
 import 'visual_geo_prior.dart';
 
@@ -115,7 +115,9 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   @override
   void initState() {
     super.initState();
-    _initRegion();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_initRegion());
+    });
     WidgetsBinding.instance.addObserver(this);
     _loadRecordChoice();
     _setup();
@@ -713,33 +715,47 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     }
     double? lat;
     double? lng;
-    String label;
-    if (mode == RegionFilterMode.manual) {
+    var label = '';
+    var priorTime = DateTime.now();
+    if (!mounted) return;
+    final allow = await showPhoneTimeLocationConfirmDialog(
+      context,
+      body: kLivePhoneQueryBody,
+    );
+    if (!mounted) return;
+    if (allow == true) {
+      final queried = await queryPhoneTimeAndLocation();
+      priorTime = queried.queriedAt;
+      if (mode == RegionFilterMode.manual) {
+        lat = widget.manualLat;
+        lng = widget.manualLng;
+        label = '手动';
+      } else {
+        lat = queried.latitude;
+        lng = queried.longitude;
+        label = '当前位置';
+        if (lat == null || lng == null) {
+          final prefs = await SharedPreferences.getInstance();
+          final useGps = prefs.getBool('use_gps') ?? true;
+          if (!useGps) {
+            lat = prefs.getDouble('manual_latitude');
+            lng = prefs.getDouble('manual_longitude');
+            label = '跟随设置';
+          }
+        }
+      }
+    } else if (mode == RegionFilterMode.manual) {
       lat = widget.manualLat;
       lng = widget.manualLng;
       label = '手动';
     } else {
-      final prefs = await SharedPreferences.getInstance();
-      final useGps = prefs.getBool('use_gps') ?? true;
-      if (!useGps) {
-        lat = prefs.getDouble('manual_latitude');
-        lng = prefs.getDouble('manual_longitude');
-      } else {
-        lat = widget.manualLat;
-        lng = widget.manualLng;
-        if (lat == null || lng == null) {
-          try {
-            final pos = await Geolocator.getLastKnownPosition();
-            if (pos != null) {
-              lat = pos.latitude;
-              lng = pos.longitude;
-            }
-          } catch (_) {}
-          lat ??= prefs.getDouble('manual_latitude');
-          lng ??= prefs.getDouble('manual_longitude');
-        }
-      }
-      label = '跟随设置';
+      setState(() {
+        _regionLabel = '时空：未查询位置';
+      });
+      _engine.allowedClasses = null;
+      _engine.classPriorBonuses = null;
+      _scheduler.clearClassificationCache();
+      return;
     }
     if (lat == null || lng == null) {
       if (mounted) {
@@ -756,7 +772,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       final bonuses = await _geoPrior.bonusesFor(
         lat: lat,
         lng: lng,
-        dateTime: DateTime.now(),
+        dateTime: priorTime,
         priorType: GeoPriorType.spatiotemporal,
       );
       _engine.allowedClasses = null;

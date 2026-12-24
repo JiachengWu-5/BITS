@@ -5,9 +5,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
+import 'batch_photo_location.dart';
 import 'batch_record.dart';
 import 'batch_store.dart';
 import 'live_camera_screen.dart';
+import 'phone_query.dart';
 import 'region_distribution.dart';
 import 'region_setting_dialog.dart';
 import 'shared_region.dart';
@@ -303,6 +305,30 @@ class _BatchIdScreenState extends State<BatchIdScreen>
       return;
     }
     _applyRegionToController();
+    _controller.clearRunPhoneQuery();
+    if (shouldAskBatchPhoneQuery(_regionMode)) {
+      if (!mounted) return;
+      final allow = await showPhoneTimeLocationConfirmDialog(
+        context,
+        body: kBatchPhoneQueryBody,
+      );
+      if (!mounted) return;
+      if (allow == null) return;
+      if (allow) {
+        final queried = await queryPhoneTimeAndLocation();
+        if (!mounted) return;
+        _controller.applyRunPhoneQuery(
+          queriedAt: queried.queriedAt,
+          latitude: queried.latitude,
+          longitude: queried.longitude,
+        );
+        if (!queried.hasLocation) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('无法获取当前位置，本次不加手机定位先验')),
+          );
+        }
+      }
+    }
     await _controller.analyzePaths(paths);
   }
 

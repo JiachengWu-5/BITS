@@ -2,11 +2,18 @@ import 'dart:io';
 import 'dart:typed_data';
 
 class BatchMediaMeta {
-  const BatchMediaMeta({this.captureTime, this.latitude, this.longitude});
+  const BatchMediaMeta({
+    this.captureTime,
+    this.latitude,
+    this.longitude,
+    this.captureTimeFromExif = false,
+  });
 
   final DateTime? captureTime;
   final double? latitude;
   final double? longitude;
+  /// True when [captureTime] came from EXIF DateTimeOriginal / DateTime.
+  final bool captureTimeFromExif;
 
   static Future<BatchMediaMeta> fromFile(String path) async {
     final lower = path.toLowerCase();
@@ -110,7 +117,12 @@ class BatchMediaMeta {
     }
 
     walkIfd(ifd0, isGps: false);
-    return BatchMediaMeta(captureTime: capture, latitude: lat, longitude: lon);
+    return BatchMediaMeta(
+      captureTime: capture,
+      latitude: lat,
+      longitude: lon,
+      captureTimeFromExif: capture != null,
+    );
   }
 
   static int _exifUnitSize(int type) {

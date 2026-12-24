@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
+import 'batch_location_dialog.dart';
 import 'batch_record.dart';
 import 'region_distribution.dart';
 
@@ -267,131 +268,16 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
   Future<void> _pickLocationAndReanalyze() async {
     final cb = widget.onReanalyzeWithLocation;
     if (cb == null || _reanalyzing) return;
-    final latCtrl = TextEditingController(
-      text: (_record.regionLatitude ?? _record.latitude)?.toStringAsFixed(4) ??
-          '',
-    );
-    final lngCtrl = TextEditingController(
-      text:
+    final action = await showBatchLocationDialog(
+      context,
+      initialLat:
+          (_record.regionLatitude ?? _record.latitude)?.toStringAsFixed(4) ?? '',
+      initialLng:
           (_record.regionLongitude ?? _record.longitude)?.toStringAsFixed(4) ??
               '',
+      initialWeek: widget.initialWeek?.toString() ?? '',
+      initialPriorType: widget.initialPriorType,
     );
-    final weekCtrl = TextEditingController(
-      text: widget.initialWeek?.toString() ?? '',
-    );
-    var selectedType = widget.initialPriorType;
-
-    final action = await showDialog<
-        ({double? lat, double? lng, int? week, GeoPriorType type, bool clear})>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('设置地点与周数'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: latCtrl,
-                  decoration: const InputDecoration(labelText: '纬度'),
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                    signed: true,
-                  ),
-                ),
-                TextField(
-                  controller: lngCtrl,
-                  decoration: const InputDecoration(labelText: '经度'),
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                    signed: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                RadioListTile<GeoPriorType>(
-                  title: const Text('时空先验（地点 + 季节）'),
-                  value: GeoPriorType.spatiotemporal,
-                  groupValue: selectedType,
-                  onChanged: (v) => setLocal(() => selectedType = v!),
-                ),
-                if (selectedType == GeoPriorType.spatiotemporal)
-                  TextField(
-                    controller: weekCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '周数（1–48，留空自动）',
-                    ),
-                    keyboardType: TextInputType.number,
-                  ),
-                RadioListTile<GeoPriorType>(
-                  title: const Text('地区先验（全年分布）'),
-                  value: GeoPriorType.regionOnly,
-                  groupValue: selectedType,
-                  onChanged: (v) => setLocal(() => selectedType = v!),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(
-                ctx,
-                (
-                  lat: null,
-                  lng: null,
-                  week: null,
-                  type: selectedType,
-                  clear: true,
-                ),
-              ),
-              child: const Text('不加位置先验'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final lat = double.tryParse(latCtrl.text.trim());
-                final lng = double.tryParse(lngCtrl.text.trim());
-                final rawWeek = int.tryParse(weekCtrl.text.trim());
-                final week =
-                    (rawWeek != null && rawWeek >= 1 && rawWeek <= 48)
-                        ? rawWeek
-                        : null;
-                if (lat == null || lng == null) {
-                  Navigator.pop(
-                    ctx,
-                    (
-                      lat: null,
-                      lng: null,
-                      week: null,
-                      type: selectedType,
-                      clear: true,
-                    ),
-                  );
-                  return;
-                }
-                Navigator.pop(
-                  ctx,
-                  (
-                    lat: lat,
-                    lng: lng,
-                    week: week,
-                    type: selectedType,
-                    clear: false,
-                  ),
-                );
-              },
-              child: const Text('重新识别'),
-            ),
-          ],
-        ),
-      ),
-    );
-    latCtrl.dispose();
-    lngCtrl.dispose();
-    weekCtrl.dispose();
     if (action == null || !mounted) return;
 
     setState(() => _reanalyzing = true);
