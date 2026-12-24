@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -23,23 +24,22 @@ import 'live_frame_preprocessor.dart';
 import 'live_recording_labeler.dart';
 import 'osea_image_engine.dart';
 import 'region_distribution.dart';
+import 'visual_geo_prior.dart';
 
-/// Real-time camera identification: SSD bird detection + OSEA classification on
+/// Real-time camera identification: SSD primary + YOLOv10n fallback bird detection + OSEA classification on
 /// preview frames, throttled to a few inferences per second. Frames arriving
 /// while an inference is running are dropped.
 class LiveCameraScreen extends ConsumerStatefulWidget {
   const LiveCameraScreen({
     super.key,
     required this.threshold,
-    this.regionMode = RegionFilterMode.off,
-    this.regionPresetId = 'hongkong',
+    this.regionMode = RegionFilterMode.followSettings,
     this.manualLat,
     this.manualLng,
   });
 
   final double threshold;
   final RegionFilterMode regionMode;
-  final String regionPresetId;
   final double? manualLat;
   final double? manualLng;
 
@@ -55,7 +55,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   final OseaImageEngine _engine = OseaImageEngine();
   final LiveFramePreprocessor _preprocessor = LiveFramePreprocessor();
   final LiveDetectionScheduler _scheduler = LiveDetectionScheduler();
-  final RegionDistribution _regionDb = RegionDistribution();
+  final VisualGeoPrior _geoPrior = VisualGeoPrior();
   String _regionLabel = '地区筛选：关';
   String? _error;
   bool _initializing = true;
@@ -71,7 +71,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   Duration _currentMinInterval = minInterval;
   Uint8List? _prevLumaGrid;
 
-  /// Target longest side passed to the SSD detector on live frames.
+  /// Target longest side passed to the primary SSD detector on live frames.
   static const int _liveDetectorMaxSide = 320;
   String _lastStage = '-';
   int _lastBoxes = 0;
@@ -538,7 +538,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       _prevLumaGrid = pre.lumaGrid;
       final motion = mad >= LiveDetectionScheduler.motionThresholdMad;
 
-      // Every frame: fast full-image SSD pass on the downscaled RGB frame.
+      // Every frame: fast full-image SSD pass on the downscaled RGB frame (with bounded YOLOv10n fallback only when extra stages run).
       var detResult = await _engine.detectRgb(
         pre.upright,
         detectorFrame: pre.det,
@@ -573,11 +573,13 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       _scheduler.recordOutcome(detected: boxes.isNotEmpty, stage: stage);
 
       final detections = <BatchDetection>[];
+      var allReused = false;
       if (boxes.isNotEmpty) {
         final limited = boxes.length > OseaImageEngine.maxBoxesPerImage
             ? boxes.sublist(0, OseaImageEngine.maxBoxesPerImage)
             : boxes;
         final part = _scheduler.partitionForClassification(limited);
+        allReused = part.toClassify.isEmpty && part.reused.isNotEmpty;
         final fresh = <BatchDetection>[];
         for (final box in part.toClassify) {
           // Live mode runs single-gamma (1.0) classification without rawHits
@@ -602,26 +604,32 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         _scheduler.clearClassificationCache();
       }
 
+      final dedupedDetections =
+          OseaImageEngine.suppressDuplicateDetections(detections);
+      final finalDetections =
+          _scheduler.smoothDetections(dedupedDetections);
+
       sw.stop();
       final elapsedMs = sw.elapsedMicroseconds / 1000.0;
       _currentMinInterval = _scheduler.nextMinInterval(
         lastFrameMs: elapsedMs,
         motionDetected: motion,
+        stableLocked: allReused,
       );
       if (!mounted) return;
       setState(() {
-        _detections = detections;
+        _detections = finalDetections;
         _analyzedSize = Size(
           pre.upright.width.toDouble(),
           pre.upright.height.toDouble(),
         );
         _lastMs = elapsedMs;
         _lastStage = stage;
-        _lastBoxes = detections.length;
+        _lastBoxes = finalDetections.length;
         _frames++;
         _avgMs = _avgMs + (_lastMs - _avgMs) / _frames;
       });
-      _logOverlay(detections, ref.read(detectionLabelStyleProvider));
+      _logOverlay(finalDetections, ref.read(detectionLabelStyleProvider));
     } catch (e) {
       debugPrint('[LiveCamera] frame failed: $e');
     }
@@ -699,21 +707,14 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         });
       }
       _engine.allowedClasses = null;
+      _engine.classPriorBonuses = null;
       _scheduler.clearClassificationCache();
       return;
     }
     double? lat;
     double? lng;
     String label;
-    if (mode == RegionFilterMode.preset) {
-      final p = kRegionPresets.firstWhere(
-        (e) => e.id == widget.regionPresetId,
-        orElse: () => kRegionPresets.first,
-      );
-      lat = p.latitude;
-      lng = p.longitude;
-      label = p.labelZh;
-    } else if (mode == RegionFilterMode.manual) {
+    if (mode == RegionFilterMode.manual) {
       lat = widget.manualLat;
       lng = widget.manualLng;
       label = '手动';
@@ -726,6 +727,17 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       } else {
         lat = widget.manualLat;
         lng = widget.manualLng;
+        if (lat == null || lng == null) {
+          try {
+            final pos = await Geolocator.getLastKnownPosition();
+            if (pos != null) {
+              lat = pos.latitude;
+              lng = pos.longitude;
+            }
+          } catch (_) {}
+          lat ??= prefs.getDouble('manual_latitude');
+          lng ??= prefs.getDouble('manual_longitude');
+        }
       }
       label = '跟随设置';
     }
@@ -736,20 +748,32 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         });
       }
       _engine.allowedClasses = null;
+      _engine.classPriorBonuses = null;
       return;
     }
     try {
-      final classes = await _regionDb.classesAt(lat, lng);
-      _engine.allowedClasses = classes;
+      // Live camera is fixed to the full spatiotemporal prior (location + week).
+      final bonuses = await _geoPrior.bonusesFor(
+        lat: lat,
+        lng: lng,
+        dateTime: DateTime.now(),
+        priorType: GeoPriorType.spatiotemporal,
+      );
+      _engine.allowedClasses = null;
+      _engine.classPriorBonuses = bonuses;
       _scheduler.clearClassificationCache();
+      final count = bonuses?.length ?? 0;
       if (mounted) {
         setState(() {
-          _regionLabel = '地区：' + label + '（' + classes.length.toString() + '种）';
+          _regionLabel = count > 0
+              ? '时空：' + label + '（' + count.toString() + '种）'
+              : '时空：' + label;
         });
       }
     } catch (e) {
       debugPrint('[LiveCamera] region load failed: ' + e.toString());
       _engine.allowedClasses = null;
+      _engine.classPriorBonuses = null;
     }
   }
   @override
@@ -773,8 +797,8 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       }
     }
     unawaited(_preprocessor.dispose());
+    unawaited(_geoPrior.dispose());
     _engine.dispose();
-    _regionDb.close();
     super.dispose();
   }
 
@@ -1109,8 +1133,7 @@ class _LiveCameraFromSettingsScreenState
 
   Future<Widget> _load() async {
     var threshold = 0.5;
-    var mode = RegionFilterMode.off;
-    var preset = 'hongkong';
+    var mode = RegionFilterMode.followSettings;
     double? lat;
     double? lng;
     try {
@@ -1121,17 +1144,15 @@ class _LiveCameraFromSettingsScreenState
       if (m != null) {
         mode = RegionFilterMode.values.firstWhere(
           (e) => e.name == m,
-          orElse: () => RegionFilterMode.off,
+          orElse: () => RegionFilterMode.followSettings,
         );
       }
-      preset = prefs.getString('batch_id_region_preset') ?? preset;
       lat = prefs.getDouble('batch_id_region_lat');
       lng = prefs.getDouble('batch_id_region_lng');
     } catch (_) {}
     return LiveCameraScreen(
       threshold: threshold,
       regionMode: mode,
-      regionPresetId: preset,
       manualLat: lat,
       manualLng: lng,
     );

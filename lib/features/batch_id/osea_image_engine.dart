@@ -16,6 +16,17 @@ import 'rgb_image_ops.dart';
 /// Detector box, normalized to the upright image.
 typedef DetBox = ({double top, double left, double bottom, double right, double score});
 
+/// Tile-local detector box mapped to upright image coordinates along with
+/// flags indicating which edges touched an interior tile seam (used to merge
+/// a single bird sliced across overlapping 2x2 / 3x3 tiles).
+typedef TileDetBox = ({
+  DetBox box,
+  bool touchesLeftSeam,
+  bool touchesRightSeam,
+  bool touchesTopSeam,
+  bool touchesBottomSeam,
+});
+
 /// Which detection stages [OseaImageEngine.identifyImage] /
 /// [OseaImageEngine.detectRgb] may run.
 enum DetectionCascade {
@@ -101,9 +112,14 @@ class OseaImageEngine {
 
   final OnnxRuntime _ort = OnnxRuntime();
   OrtSession? _detect;
+  OrtSession? _yoloDetect;
   OrtSession? _classify;
   List<_OseaSpecies> _info = const [];
   bool _loaded = false;
+
+  /// Reusable detector input tensor (`[1, 3, 640, 640]`) for YOLOv10n.
+  final Float32List _yoloTensorBuf =
+      Float32List(3 * yoloInputSize * yoloInputSize);
 
   /// Reusable classifier input tensor (`[1, 3, 224, 224]`) to avoid per-crop
   /// 600 KB allocations on the live camera hot path.
@@ -121,18 +137,47 @@ class OseaImageEngine {
   /// Null or empty = no region prior.
   Set<int>? allowedClasses;
 
-  /// Soft prior bonus added to the logits of [allowedClasses] (bench: +2.5).
+  /// Optional continuous per-class logit bonuses (e.g. from
+  /// BirdNET+ Geomodel V4.0 spatiotemporal scores). When non-empty, takes
+  /// precedence over binary [allowedClasses] + [regionPriorBonus].
+  Map<int, double>? classPriorBonuses;
+
+  /// Soft prior bonus added to the logits of [allowedClasses].
+  /// Raised to +5.5 so local species (e.g. local Turdus mandarinus)
+  /// reliably beat Western-dataset-biased congeners (e.g. Turdus merula)
+  /// while still allowing unmistakable vagrants/escapees to surface.
   double regionPriorBonus = softPriorBonus;
 
+  /// COCO `bird` class index for SSD MobileNet (primary detector).
   static const int birdClassIndex = 16;
+
+  /// COCO `bird` class index for YOLOv10n (bounded fallback detector).
+  static const int yoloBirdClassIndex = 14;
+  static const int yoloInputSize = 640;
   static const double minDetectScore = 0.5;
 
-  /// Tiled stages (2x2 / 3x3) use a lower detector threshold (bench: 0.35).
+  /// Tiled SSD stages (2x2 / 3x3) use a lower detector threshold (bench: 0.35).
   static const double tileDetectScore = 0.35;
-  static const double softPriorBonus = 2.5;
+
+  /// Gray-padded SSD stage uses 0.35 so whole-bird close-ups win before
+  /// falling into 2x2 tiling.
+  static const double paddedDetectScore = 0.35;
+
+  /// Threshold for the bounded YOLOv10n fallback (full + gray-padded only).
+  static const double yoloMinDetectScore = 0.25;
+
+  /// Context padding fraction added around the expanded square crop passed to
+  /// the species classifier.
+  static const double cropContextMargin = 0.15;
+  static const double softPriorBonus = 5.5;
 
   /// Brightness variants whose logits are averaged (bench: 1.0, 0.7, 0.5).
   static const List<double> gammaValues = [1.0, 0.7, 0.5];
+
+  /// When the first gamma pass reaches this top-1 confidence (after any active
+  /// region/geo prior), skip the remaining TTA gamma passes to save ~66% CNN
+  /// compute and heat on clear shots.
+  static const double ttaEarlyStopConfidence = 0.85;
   static const int maxBoxesPerImage = 6;
 
   /// Cross-tile / nested duplicate box suppression thresholds.
@@ -143,6 +188,12 @@ class OseaImageEngine {
   static const double duplicateIouThreshold = 0.50;
   static const double duplicateIosThreshold = 0.75;
   static const double duplicateIosMinIou = 0.25;
+
+  /// Post-classification duplicate suppression thresholds (close-up birds).
+  static const double sameSpeciesIouThreshold = 0.25;
+  static const double sameSpeciesIosThreshold = 0.70;
+  static const double nestedPartIosThreshold = 0.85;
+  static const double nestedPartConfidenceMargin = 0.10;
   static const List<double> mean = [0.485, 0.456, 0.406];
   static const List<double> std = [0.229, 0.224, 0.225];
   static const int _clsInputSize = 224;
@@ -177,21 +228,28 @@ class OseaImageEngine {
   /// Computes the top-[k] softmax probabilities in O(N) time without allocating
   /// full-size exponent or sort-index lists.
   ///
-  /// When [priorClasses] is non-empty, [priorBonus] is added to matching logits
-  /// before both ranking and normalization.
+  /// When [priorBonuses] is non-empty, its per-index bonus is added to
+  /// matching logits before both ranking and normalization (taking precedence
+  /// over binary [priorClasses] + [priorBonus]). Otherwise, when [priorClasses]
+  /// is non-empty, [priorBonus] is added to matching logits.
   static List<({int index, double prob})> topKSoftmax(
     List<double> logits,
     int k, {
     Set<int>? priorClasses,
     double priorBonus = 0.0,
+    Map<int, double>? priorBonuses,
   }) {
     final n = logits.length;
     if (n == 0 || k <= 0) return const [];
     final limit = k < n ? k : n;
-    final Set<int>? prior =
-        (priorClasses != null && priorClasses.isNotEmpty && priorBonus != 0.0)
-            ? priorClasses
-            : null;
+    final Map<int, double>? bonusMap =
+        (priorBonuses != null && priorBonuses.isNotEmpty) ? priorBonuses : null;
+    final Set<int>? prior = (bonusMap == null &&
+            priorClasses != null &&
+            priorClasses.isNotEmpty &&
+            priorBonus != 0.0)
+        ? priorClasses
+        : null;
 
     final topIdx = List<int>.filled(limit, -1);
     final topVal = List<double>.filled(limit, double.negativeInfinity);
@@ -200,7 +258,10 @@ class OseaImageEngine {
 
     for (var i = 0; i < n; i++) {
       var v = logits[i];
-      if (prior != null && prior.contains(i)) {
+      if (bonusMap != null) {
+        final b = bonusMap[i];
+        if (b != null) v += b;
+      } else if (prior != null && prior.contains(i)) {
         v += priorBonus;
       }
       if (v > maxV) maxV = v;
@@ -230,7 +291,10 @@ class OseaImageEngine {
     var sumExp = 0.0;
     for (var i = 0; i < n; i++) {
       var v = logits[i];
-      if (prior != null && prior.contains(i)) {
+      if (bonusMap != null) {
+        final b = bonusMap[i];
+        if (b != null) v += b;
+      } else if (prior != null && prior.contains(i)) {
         v += priorBonus;
       }
       sumExp += math.exp(v - maxV);
@@ -289,6 +353,26 @@ class OseaImageEngine {
     _loaded = true;
   }
 
+  Future<OrtSession> _ensureYoloLoaded() async {
+    final existing = _yoloDetect;
+    if (existing != null) return existing;
+    final dir = await getApplicationSupportDirectory();
+    final modelDir = Directory(dir.path + '/osea_models');
+    if (!await modelDir.exists()) {
+      await modelDir.create(recursive: true);
+    }
+    final yoloPath = await _materializeAsset(
+      'assets/models/osea/yolov10n.onnx',
+      modelDir.path + '/yolov10n.onnx',
+    );
+    final session = await _ort.createSession(
+      yoloPath,
+      options: buildOrtSessionOptions(intraOpNumThreads: 2),
+    );
+    _yoloDetect = session;
+    return session;
+  }
+
   Future<String> _materializeAsset(String asset, String destPath) async {
     final dest = File(destPath);
     if (await dest.exists() && await dest.length() > 0) {
@@ -343,7 +427,41 @@ class OseaImageEngine {
       borderFrac: paddedFallbackBorder,
       maxSide: maxSide,
     );
-    final found = await _detectBirdsRgb(padded.buffer);
+    final found = await _detectBirdsRgb(
+      padded.buffer,
+      minScore: paddedDetectScore,
+    );
+    final sx = padded.scaleX;
+    final sy = padded.scaleY;
+    final offX = padded.padOffsetX;
+    final offY = padded.padOffsetY;
+    double cx(double v) => v.clamp(0.0, 1.0).toDouble();
+    return found
+        .map((d) => (
+              top: cx(d.top * sy - offY),
+              left: cx(d.left * sx - offX),
+              bottom: cx(d.bottom * sy - offY),
+              right: cx(d.right * sx - offX),
+              score: d.score,
+            ))
+        .where((d) => d.right > d.left && d.bottom > d.top)
+        .toList();
+  }
+
+  /// Gray-padded YOLOv10n fallback pass (bounded, never run on tiles).
+  Future<List<DetBox>> _detectBirdsYoloPaddedRgb(
+    RgbBuffer working, {
+    int maxSide = paddedFallbackSide,
+  }) async {
+    final padded = buildGrayPaddedRgb(
+      working,
+      borderFrac: paddedFallbackBorder,
+      maxSide: maxSide,
+    );
+    final found = await _detectBirdsYoloRgb(
+      padded.buffer,
+      minScore: yoloMinDetectScore,
+    );
     final sx = padded.scaleX;
     final sy = padded.scaleY;
     final offX = padded.padOffsetX;
@@ -393,11 +511,27 @@ class OseaImageEngine {
               cascade == DetectionCascade.paddedOnly);
       if (runPadded) {
         final padSide = detectorMaxSide ?? paddedFallbackSide;
+        final padFrame = detectorFrame ?? _downscaleIfNeeded(upright, padSide);
         detections = await _detectBirdsPaddedRgb(
-          detectorFrame ?? _downscaleIfNeeded(upright, padSide),
+          padFrame,
           maxSide: math.min(paddedFallbackSide, padSide),
         );
         if (detections.isNotEmpty) stage = 'p2_pad';
+
+        // Bounded YOLOv10n fallback (at most 2 calls, never on tiles):
+        // rescues close-up birds that SSD misses before falling into tiling.
+        if (detections.isEmpty) {
+          final yoloFrame = _downscaleIfNeeded(upright, yoloInputSize);
+          detections = await _detectBirdsYoloRgb(yoloFrame);
+          if (detections.isNotEmpty) stage = 'p2_pad';
+        }
+        if (detections.isEmpty) {
+          detections = await _detectBirdsYoloPaddedRgb(
+            detectorFrame ?? _downscaleIfNeeded(upright, paddedFallbackSide),
+            maxSide: paddedFallbackSide,
+          );
+          if (detections.isNotEmpty) stage = 'p2_pad';
+        }
       }
     }
 
@@ -450,7 +584,7 @@ class OseaImageEngine {
     bool computeRawHits = false,
   }) async {
     await load();
-    final rgb224 = cropAndResizeRgb(
+    final rgb224 = cropSquareContextAndResizeRgb(
       upright,
       top: box.top,
       left: box.left,
@@ -458,6 +592,7 @@ class OseaImageEngine {
       right: box.right,
       dstW: _clsInputSize,
       dstH: _clsInputSize,
+      contextMargin: cropContextMargin,
     );
     final classified = await _classifyCropRgb224(
       rgb224,
@@ -478,11 +613,11 @@ class OseaImageEngine {
   /// Combined pipeline for an already decoded, upright image (photos or
   /// camera frames).
   ///
-  /// Detection cascade (same as bench/combined_fix_bench.py):
-  ///  1. full 1280 working image @0.50
-  ///  2. gray-padded copy @0.50
-  ///  3. 2x2 tiles (60%) of the full-resolution upright image @0.35
-  ///  4. 3x3 tiles (42%) of the full-resolution upright image @0.35
+  /// Detection cascade (hybrid SSD primary + bounded YOLOv10n fallback):
+  ///  1. full 1280 working image via SSD @0.50
+  ///  2. gray-padded SSD @0.35, then bounded YOLOv10n full + gray-padded @0.25
+  ///  3. 2x2 tiles (60%) via fast SSD @0.35 (relaxed seam epsilon 0.06)
+  ///  4. 3x3 tiles (42%) via fast SSD @0.35 (relaxed seam epsilon 0.06)
   /// [cascade] decides which stages may run: [DetectionCascade.full] runs all
   /// (batch photos); [DetectionCascade.fullImageOnly] stops after stage 1;
   /// [DetectionCascade.extrasOnly] runs stages 2-4 only; and the single-stage
@@ -545,7 +680,7 @@ class OseaImageEngine {
     if (detections.isNotEmpty) {
       for (final d in detections.take(maxBoxesPerImage)) {
         // All boxes are normalized; crops come from the 1280 working image.
-        final rgb224 = cropAndResizeRgb(
+        final rgb224 = cropSquareContextAndResizeRgb(
           working,
           top: d.top,
           left: d.left,
@@ -553,6 +688,7 @@ class OseaImageEngine {
           right: d.right,
           dstW: _clsInputSize,
           dstH: _clsInputSize,
+          contextMargin: cropContextMargin,
         );
         final classified = await _classifyCropRgb224(
           rgb224,
@@ -569,9 +705,10 @@ class OseaImageEngine {
           rawHits: classified.rawHits,
         ));
       }
+      final finalOut = deduplicate ? suppressDuplicateDetections(out) : out;
       return OseaImageResult(
         detected: true,
-        detections: out,
+        detections: finalOut,
         usedPaddedPass: stage == 'p2_pad',
         detectionStage: stage,
       );
@@ -636,6 +773,69 @@ class OseaImageEngine {
     return kept;
   }
 
+  /// Post-classification duplicate suppression to eliminate multiple boxes on
+  /// a single close-up bird (e.g. body box + head/wing sub-box, or tiled
+  /// partial overlaps classified as the same species).
+  static List<BatchDetection> suppressDuplicateDetections(
+    List<BatchDetection> detections,
+  ) {
+    if (detections.length <= 1) return List<BatchDetection>.of(detections);
+    final sorted = List<BatchDetection>.of(detections)
+      ..sort((a, b) {
+        final cmp = b.detectorScore.compareTo(a.detectorScore);
+        if (cmp != 0) return cmp;
+        return b.confidence.compareTo(a.confidence);
+      });
+    final kept = <BatchDetection>[];
+    for (final cand in sorted) {
+      final candBox = (
+        top: cand.top,
+        left: cand.left,
+        bottom: cand.bottom,
+        right: cand.right,
+        score: cand.detectorScore,
+      );
+      final candArea =
+          math.max(0.0, cand.right.clamp(0.0, 1.0) - cand.left.clamp(0.0, 1.0)) *
+              math.max(0.0, cand.bottom.clamp(0.0, 1.0) - cand.top.clamp(0.0, 1.0));
+      final candModelIdx = cand.bestHit?.modelIndex;
+      var duplicate = false;
+      for (final ref in kept) {
+        final refBox = (
+          top: ref.top,
+          left: ref.left,
+          bottom: ref.bottom,
+          right: ref.right,
+          score: ref.detectorScore,
+        );
+        final refArea =
+            math.max(0.0, ref.right.clamp(0.0, 1.0) - ref.left.clamp(0.0, 1.0)) *
+                math.max(0.0, ref.bottom.clamp(0.0, 1.0) - ref.top.clamp(0.0, 1.0));
+        final metrics = boxOverlapMetrics(refBox, candBox);
+        final refModelIdx = ref.bestHit?.modelIndex;
+        final sameSpecies = refModelIdx != null &&
+            candModelIdx != null &&
+            refModelIdx == candModelIdx;
+        if (sameSpecies &&
+            (metrics.iou >= sameSpeciesIouThreshold ||
+                metrics.ios >= sameSpeciesIosThreshold)) {
+          duplicate = true;
+          break;
+        }
+        if (metrics.ios >= nestedPartIosThreshold &&
+            candArea < refArea * 0.75 &&
+            cand.confidence < ref.confidence + nestedPartConfidenceMargin) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        kept.add(cand);
+      }
+    }
+    return kept;
+  }
+
   /// Computes IoU and intersection-over-smaller (IoS) for two normalized boxes.
   static ({double iou, double ios}) boxOverlapMetrics(DetBox a, DetBox b) {
     final ax1 = a.left.clamp(0.0, 1.0);
@@ -666,6 +866,92 @@ class OseaImageEngine {
     );
   }
 
+  /// Margin within which a tile-local box edge is considered touching an
+  /// interior tile seam. Relaxed to 0.06 so boxes stopping slightly short of
+  /// a tile edge (e.g. 0.959) still bridge across overlapping tiles.
+  static const double _tileSeamEpsilon = 0.06;
+
+  /// Minimum 1D orthogonal overlap ratio required to bridge two half-bird
+  /// detections meeting across an interior tile seam.
+  static const double _tileSeamMinOrthOverlap = 0.40;
+
+  /// Iteratively merges overlapping boxes from tiled detection that were split
+  /// across an interior tile seam (e.g. a close-up bird straddling the 2x2
+  /// 0.40/0.60 overlap region).
+  static List<DetBox> mergeTileSplitBoxes(List<TileDetBox> tileBoxes) {
+    if (tileBoxes.length <= 1) {
+      return [for (final t in tileBoxes) t.box];
+    }
+    final active = List<TileDetBox>.of(tileBoxes);
+    var mergedAny = true;
+    while (mergedAny) {
+      mergedAny = false;
+      for (var i = 0; i < active.length; i++) {
+        for (var j = i + 1; j < active.length; j++) {
+          final a = active[i];
+          final b = active[j];
+          final ab = a.box;
+          final bb = b.box;
+          final ix1 = math.max(ab.left, bb.left);
+          final iy1 = math.max(ab.top, bb.top);
+          final ix2 = math.min(ab.right, bb.right);
+          final iy2 = math.min(ab.bottom, bb.bottom);
+          final iw = ix2 - ix1;
+          final ih = iy2 - iy1;
+          if (iw <= 0.0 || ih <= 0.0) continue;
+
+          final wA = math.max(0.0, ab.right - ab.left);
+          final wB = math.max(0.0, bb.right - bb.left);
+          final hA = math.max(0.0, ab.bottom - ab.top);
+          final hB = math.max(0.0, bb.bottom - bb.top);
+          final minW = math.min(wA, wB);
+          final minH = math.min(hA, hB);
+
+          final horizBridge =
+              ((a.touchesRightSeam && b.touchesLeftSeam) ||
+                      (a.touchesLeftSeam && b.touchesRightSeam)) &&
+                  minH > 0.0 &&
+                  (ih / minH) >= _tileSeamMinOrthOverlap;
+          final vertBridge =
+              ((a.touchesBottomSeam && b.touchesTopSeam) ||
+                      (a.touchesTopSeam && b.touchesBottomSeam)) &&
+                  minW > 0.0 &&
+                  (iw / minW) >= _tileSeamMinOrthOverlap;
+
+          if (!horizBridge && !vertBridge) continue;
+
+          final unionBox = (
+            top: math.min(ab.top, bb.top),
+            left: math.min(ab.left, bb.left),
+            bottom: math.max(ab.bottom, bb.bottom),
+            right: math.max(ab.right, bb.right),
+            score: math.max(ab.score, bb.score),
+          );
+          active[i] = (
+            box: unionBox,
+            touchesLeftSeam: (unionBox.left == ab.left && a.touchesLeftSeam) ||
+                (unionBox.left == bb.left && b.touchesLeftSeam),
+            touchesRightSeam:
+                (unionBox.right == ab.right && a.touchesRightSeam) ||
+                    (unionBox.right == bb.right && b.touchesRightSeam),
+            touchesTopSeam: (unionBox.top == ab.top && a.touchesTopSeam) ||
+                (unionBox.top == bb.top && b.touchesTopSeam),
+            touchesBottomSeam:
+                (unionBox.bottom == ab.bottom && a.touchesBottomSeam) ||
+                    (unionBox.bottom == bb.bottom && b.touchesBottomSeam),
+          );
+          active.removeAt(j);
+          mergedAny = true;
+          break;
+        }
+        if (mergedAny) break;
+      }
+    }
+    final result = [for (final t in active) t.box]
+      ..sort((a, b) => b.score.compareTo(a.score));
+    return result;
+  }
+
   /// Tiled detection on the full-resolution upright RGB image.
   /// Returned boxes are normalized to the full image.
   Future<List<DetBox>> _detectGridRgb(
@@ -683,9 +969,13 @@ class OseaImageEngine {
     final xs = [for (var i = 0; i < gridN; i++) (i * (w - tw) / (gridN - 1)).round()];
     final ys = [for (var i = 0; i < gridN; i++) (i * (h - th) / (gridN - 1)).round()];
     final maxSide = tileMaxSide ?? math.max(tw, th);
-    final dets = <DetBox>[];
+    final tileDets = <TileDetBox>[];
     for (final y0 in ys) {
       for (final x0 in xs) {
+        final hasLeftSeam = x0 > 0;
+        final hasRightSeam = x0 + tw < w;
+        final hasTopSeam = y0 > 0;
+        final hasBottomSeam = y0 + th < h;
         final tile = cropTileAndResize(
           im,
           x0: x0,
@@ -696,20 +986,76 @@ class OseaImageEngine {
         );
         final found = await _detectBirdsRgb(tile, minScore: minScore);
         for (final d in found) {
-          dets.add((
-            top: (y0 + d.top * th) / h,
-            left: (x0 + d.left * tw) / w,
-            bottom: (y0 + d.bottom * th) / h,
-            right: (x0 + d.right * tw) / w,
-            score: d.score,
+          tileDets.add((
+            box: (
+              top: (y0 + d.top * th) / h,
+              left: (x0 + d.left * tw) / w,
+              bottom: (y0 + d.bottom * th) / h,
+              right: (x0 + d.right * tw) / w,
+              score: d.score,
+            ),
+            touchesLeftSeam: hasLeftSeam && d.left <= _tileSeamEpsilon,
+            touchesRightSeam: hasRightSeam && d.right >= 1.0 - _tileSeamEpsilon,
+            touchesTopSeam: hasTopSeam && d.top <= _tileSeamEpsilon,
+            touchesBottomSeam:
+                hasBottomSeam && d.bottom >= 1.0 - _tileSeamEpsilon,
           ));
         }
       }
     }
-    dets.sort((a, b) => b.score.compareTo(a.score));
-    return dets;
+    return mergeTileSplitBoxes(tileDets);
   }
 
+  /// Parses flat YOLOv10n end-to-end `[1, 300, 6]` output rows
+  /// `[x1, y1, x2, y2, score, classId]` back into normalized upright image
+  /// coordinates after undoing letterbox padding and scaling.
+  static List<DetBox> parseYoloV10Output(
+    List<dynamic> raw, {
+    required int imgW,
+    required int imgH,
+    required double scale,
+    required double padX,
+    required double padY,
+    double minScore = yoloMinDetectScore,
+  }) {
+    if (imgW <= 0 || imgH <= 0 || !scale.isFinite || scale <= 0.0) {
+      return const [];
+    }
+    final results = <DetBox>[];
+    for (var i = 0; i + 5 < raw.length; i += 6) {
+      final x1 = (raw[i] as num).toDouble();
+      final y1 = (raw[i + 1] as num).toDouble();
+      final x2 = (raw[i + 2] as num).toDouble();
+      final y2 = (raw[i + 3] as num).toDouble();
+      final score = (raw[i + 4] as num).toDouble();
+      final classId = (raw[i + 5] as num).toDouble();
+      if (!(x1.isFinite &&
+          y1.isFinite &&
+          x2.isFinite &&
+          y2.isFinite &&
+          score.isFinite &&
+          classId.isFinite)) {
+        continue;
+      }
+      if (classId.round() != yoloBirdClassIndex || score < minScore) continue;
+      final left = ((x1 - padX) / scale / imgW).clamp(0.0, 1.0).toDouble();
+      final top = ((y1 - padY) / scale / imgH).clamp(0.0, 1.0).toDouble();
+      final right = ((x2 - padX) / scale / imgW).clamp(0.0, 1.0).toDouble();
+      final bottom = ((y2 - padY) / scale / imgH).clamp(0.0, 1.0).toDouble();
+      if (right > left && bottom > top) {
+        results.add((
+          top: top,
+          left: left,
+          bottom: bottom,
+          right: right,
+          score: score,
+        ));
+      }
+    }
+    return results;
+  }
+
+  /// Primary fast SSD MobileNet bird detector (`uint8 [1, H, W, 3]`).
   Future<List<DetBox>> _detectBirdsRgb(
     RgbBuffer image, {
     double minScore = minDetectScore,
@@ -765,9 +1111,52 @@ class OseaImageEngine {
     }
   }
 
+  /// Lazy-loaded bounded YOLOv10n fallback detector (`float32 [1, 3, 640, 640]`).
+  Future<List<DetBox>> _detectBirdsYoloRgb(
+    RgbBuffer image, {
+    double minScore = yoloMinDetectScore,
+  }) async {
+    final session = await _ensureYoloLoaded();
+    final lb = letterboxRgbToNchw(
+      image,
+      yoloInputSize,
+      outTensor: _yoloTensorBuf,
+    );
+    final input = await OrtValue.fromList(
+      lb.tensor,
+      [1, 3, yoloInputSize, yoloInputSize],
+    );
+    Map<String, OrtValue>? outputs;
+    try {
+      final inName = session.inputNames.first;
+      outputs = await session.run({inName: input});
+      final outT = outputs[session.outputNames.first]!;
+      final raw = await outT.asFlattenedList();
+      return parseYoloV10Output(
+        raw,
+        imgW: image.width,
+        imgH: image.height,
+        scale: lb.scale,
+        padX: lb.padX,
+        padY: lb.padY,
+        minScore: minScore,
+      );
+    } finally {
+      await input.dispose();
+      if (outputs != null) {
+        for (final t in outputs.values) {
+          await t.dispose();
+        }
+      }
+    }
+  }
+
   /// Classifies a pre-resized `224×224` packed RGB crop:
-  ///  - averages logits across [gammas] using precomputed fused LUTs;
-  ///  - applies soft region prior (+[regionPriorBonus] on [allowedClasses]);
+  ///  - runs the first gamma pass and exits early when top-1 confidence meets
+  ///    [ttaEarlyStopConfidence], otherwise averages logits across all
+  ///    [gammas] using precomputed fused LUTs;
+  ///  - applies soft spatiotemporal prior (`classPriorBonuses` or binary
+  ///    `allowedClasses`);
   ///  - returns top 5 via O(N) [topKSoftmax], skipping `rawHits` when
   ///    [computeRawHits] is false.
   Future<ClassifyCropResult> _classifyCropRgb224(
@@ -776,21 +1165,8 @@ class OseaImageEngine {
     bool computeRawHits = true,
   }) async {
     final n = _info.length;
-    final List<double> avg;
-    if (gammas.length == 1) {
-      final lg = await _logitsForRgb224(rgb224, gammas.first);
-      avg = lg.length >= n ? lg : List<double>.of(lg);
-    } else {
-      final inv = 1.0 / gammas.length;
-      avg = List<double>.filled(n, 0.0);
-      for (final g in gammas) {
-        final lg = await _logitsForRgb224(rgb224, g);
-        final lim = n < lg.length ? n : lg.length;
-        for (var i = 0; i < lim; i++) {
-          avg[i] += lg[i] * inv;
-        }
-      }
-    }
+    final allowed = allowedClasses;
+    final bonusMap = classPriorBonuses;
 
     BatchSpeciesHit hitFor(int i, double prob) {
       final sp = _info[i];
@@ -803,18 +1179,64 @@ class OseaImageEngine {
       );
     }
 
+    final firstLg = await _logitsForRgb224(rgb224, gammas.first);
+    final firstTrimmed =
+        firstLg.length > n ? firstLg.sublist(0, n) : firstLg;
+
+    if (gammas.length > 1) {
+      final firstTop = topKSoftmax(
+        firstTrimmed,
+        5,
+        priorClasses: allowed,
+        priorBonus: regionPriorBonus,
+        priorBonuses: bonusMap,
+      );
+      if (firstTop.isNotEmpty &&
+          firstTop.first.prob >= ttaEarlyStopConfidence) {
+        final rawHits = computeRawHits
+            ? [
+                for (final w in topKSoftmax(firstTrimmed, 5))
+                  hitFor(w.index, w.prob),
+              ]
+            : const <BatchSpeciesHit>[];
+        return ClassifyCropResult(
+          hits: [for (final w in firstTop) hitFor(w.index, w.prob)],
+          rawHits: rawHits,
+        );
+      }
+    }
+
+    final List<double> avg;
+    if (gammas.length == 1) {
+      avg = firstTrimmed;
+    } else {
+      final inv = 1.0 / gammas.length;
+      avg = List<double>.filled(n, 0.0);
+      final firstLim = n < firstTrimmed.length ? n : firstTrimmed.length;
+      for (var i = 0; i < firstLim; i++) {
+        avg[i] += firstTrimmed[i] * inv;
+      }
+      for (var gi = 1; gi < gammas.length; gi++) {
+        final lg = await _logitsForRgb224(rgb224, gammas[gi]);
+        final lim = n < lg.length ? n : lg.length;
+        for (var i = 0; i < lim; i++) {
+          avg[i] += lg[i] * inv;
+        }
+      }
+    }
+
     final rawHits = computeRawHits
         ? [
             for (final w in topKSoftmax(avg, 5)) hitFor(w.index, w.prob),
           ]
         : const <BatchSpeciesHit>[];
 
-    final allowed = allowedClasses;
     final top = topKSoftmax(
       avg,
       5,
       priorClasses: allowed,
       priorBonus: regionPriorBonus,
+      priorBonuses: bonusMap,
     );
     final hits = [
       for (final w in top) hitFor(w.index, w.prob),
@@ -854,11 +1276,14 @@ class OseaImageEngine {
 
   Future<void> dispose() async {
     final d = _detect;
+    final y = _yoloDetect;
     final c = _classify;
     _detect = null;
+    _yoloDetect = null;
     _classify = null;
     _loaded = false;
     if (d != null) await d.close();
+    if (y != null) await y.close();
     if (c != null) await c.close();
   }
 }

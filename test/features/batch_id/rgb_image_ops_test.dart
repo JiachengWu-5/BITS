@@ -125,6 +125,83 @@ void main() {
       expect(out[plane], closeTo(luts[1][100], 1e-6));
       expect(out[2 * plane], closeTo(luts[2][200], 1e-6));
     });
+
+    test('letterboxRgbToNchw preserves aspect ratio, pads with 114/255, and reuses buffer', () {
+      // 4x2 solid red image letterboxed into 8x8 -> scale=2.0, newW=8, newH=4, padX=0, padY=2.
+      final srcBytes = Uint8List(4 * 2 * 3);
+      for (var i = 0; i < srcBytes.length; i += 3) {
+        srcBytes[i] = 255;
+      }
+      final src = RgbBuffer(bytes: srcBytes, width: 4, height: 2);
+      final reusable = Float32List(3 * 8 * 8);
+      final lb = letterboxRgbToNchw(src, 8, outTensor: reusable);
+
+      expect(identical(lb.tensor, reusable), isTrue);
+      expect(lb.scale, closeTo(2.0, 1e-6));
+      expect(lb.padX, closeTo(0.0, 1e-6));
+      expect(lb.padY, closeTo(2.0, 1e-6));
+
+      const plane = 8 * 8;
+      // Top pad row (y=0, x=0) -> 114 / 255 on all 3 channels.
+      expect(lb.tensor[0], closeTo(114 / 255.0, 1e-5));
+      expect(lb.tensor[plane], closeTo(114 / 255.0, 1e-5));
+      expect(lb.tensor[2 * plane], closeTo(114 / 255.0, 1e-5));
+      // Inner pixel (y=2, x=0) -> red (1.0, 0.0, 0.0).
+      final inner = 2 * 8;
+      expect(lb.tensor[inner], closeTo(1.0, 1e-5));
+      expect(lb.tensor[plane + inner], closeTo(0.0, 1e-5));
+      expect(lb.tensor[2 * plane + inner], closeTo(0.0, 1e-5));
+      // Bottom pad row (y=7, x=7) -> 114 / 255.
+      final bot = 7 * 8 + 7;
+      expect(lb.tensor[bot], closeTo(114 / 255.0, 1e-5));
+      expect(lb.tensor[plane + bot], closeTo(114 / 255.0, 1e-5));
+      expect(lb.tensor[2 * plane + bot], closeTo(114 / 255.0, 1e-5));
+    });
+
+    test('cropSquareContextAndResizeRgb expands to a padded square and clamps to bounds', () {
+      // 100x100 image: paint a 20x10 red rectangle centered at (50, 50) -> x=[40,60), y=[45,55).
+      // Remaining pixels are blue so we can confirm context padding is included.
+      final bytes = Uint8List(100 * 100 * 3);
+      for (var y = 0; y < 100; y++) {
+        for (var x = 0; x < 100; x++) {
+          final i = (y * 100 + x) * 3;
+          if (x >= 40 && x < 60 && y >= 45 && y < 55) {
+            bytes[i] = 255;
+          } else {
+            bytes[i + 2] = 255;
+          }
+        }
+      }
+      final src = RgbBuffer(bytes: bytes, width: 100, height: 100);
+      final crop = cropSquareContextAndResizeRgb(
+        src,
+        top: 0.45,
+        left: 0.40,
+        bottom: 0.55,
+        right: 0.60,
+        dstW: 20,
+        dstH: 20,
+        contextMargin: 0.15,
+      );
+      // Corner pixel should be blue context padding around the red bird box.
+      expect(crop.sublist(0, 3), [0, 0, 255]);
+      // Center pixel (10, 10) should be pure red.
+      final c = (10 * 20 + 10) * 3;
+      expect(crop.sublist(c, c + 3), [255, 0, 0]);
+
+      // Near-corner box must clamp safely without throwing RangeError.
+      final edgeCrop = cropSquareContextAndResizeRgb(
+        src,
+        top: 0.0,
+        left: 0.0,
+        bottom: 0.10,
+        right: 0.10,
+        dstW: 8,
+        dstH: 8,
+        contextMargin: 0.15,
+      );
+      expect(edgeCrop.length, 8 * 8 * 3);
+    });
   });
 
   group('OseaImageEngine.topKSoftmax', () {

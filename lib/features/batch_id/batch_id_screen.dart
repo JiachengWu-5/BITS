@@ -30,12 +30,12 @@ class _BatchIdScreenState extends State<BatchIdScreen>
   late final BatchIdController _controller;
   late final TabController _tabs;
   double _threshold = kDefaultBatchThreshold;
-  RegionFilterMode _regionMode = RegionFilterMode.off;
-  String _regionPresetId = 'hongkong';
+  RegionFilterMode _regionMode = RegionFilterMode.followSettings;
+  GeoPriorType _priorType = GeoPriorType.spatiotemporal;
   double? _manualLat;
   double? _manualLng;
+  int? _manualWeek;
   static const _regionModeKey = 'batch_id_region_mode';
-  static const _regionPresetKey = 'batch_id_region_preset';
   static const _regionLatKey = 'batch_id_region_lat';
   static const _regionLngKey = 'batch_id_region_lng';
 
@@ -84,20 +84,29 @@ class _BatchIdScreenState extends State<BatchIdScreen>
     try {
       final prefs = await SharedPreferences.getInstance();
       final mode = prefs.getString(_regionModeKey);
-      final preset = prefs.getString(_regionPresetKey);
+      final prior = prefs.getString(RegionSetting.priorTypeKey);
       final lat = prefs.getDouble(_regionLatKey);
       final lng = prefs.getDouble(_regionLngKey);
+      final rawWeek = prefs.getInt(RegionSetting.weekKey);
+      final week =
+          (rawWeek != null && rawWeek >= 1 && rawWeek <= 48) ? rawWeek : null;
       if (!mounted) return;
       setState(() {
         if (mode != null) {
           _regionMode = RegionFilterMode.values.firstWhere(
             (e) => e.name == mode,
-            orElse: () => RegionFilterMode.off,
+            orElse: () => RegionFilterMode.followSettings,
           );
         }
-        if (preset != null) _regionPresetId = preset;
+        if (prior != null) {
+          _priorType = GeoPriorType.values.firstWhere(
+            (e) => e.name == prior,
+            orElse: () => GeoPriorType.spatiotemporal,
+          );
+        }
         _manualLat = lat;
         _manualLng = lng;
+        _manualWeek = week;
       });
       _applyRegionToController();
     } catch (_) {}
@@ -107,34 +116,43 @@ class _BatchIdScreenState extends State<BatchIdScreen>
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_regionModeKey, _regionMode.name);
-      await prefs.setString(_regionPresetKey, _regionPresetId);
+      await prefs.setString(RegionSetting.priorTypeKey, _priorType.name);
       if (_manualLat != null) await prefs.setDouble(_regionLatKey, _manualLat!);
       if (_manualLng != null) await prefs.setDouble(_regionLngKey, _manualLng!);
+      if (_manualWeek != null && _manualWeek! >= 1 && _manualWeek! <= 48) {
+        await prefs.setInt(RegionSetting.weekKey, _manualWeek!);
+      } else {
+        await prefs.remove(RegionSetting.weekKey);
+      }
     } catch (_) {}
   }
 
   void _applyRegionToController() {
     _controller.regionMode = _regionMode;
-    _controller.regionPresetId = _regionPresetId;
+    _controller.priorType = _priorType;
     _controller.manualRegionLat = _manualLat;
     _controller.manualRegionLng = _manualLng;
+    _controller.manualRegionWeek = _manualWeek;
   }
 
   String get _regionLabel {
+    final weekSuffix =
+        (_priorType == GeoPriorType.spatiotemporal && _manualWeek != null)
+            ? '·第$_manualWeek周'
+            : '';
+    final typeSuffix =
+        (_priorType == GeoPriorType.spatiotemporal ? ' · 时空' : ' · 地区') +
+            weekSuffix;
     switch (_regionMode) {
       case RegionFilterMode.off:
-        return '地区筛选：关';
-      case RegionFilterMode.preset:
-        final p = kRegionPresets.firstWhere(
-          (e) => e.id == _regionPresetId,
-          orElse: () => kRegionPresets.first,
-        );
-        return '地区：' + p.labelZh;
+        return '先验：关';
       case RegionFilterMode.manual:
-        if (_manualLat == null || _manualLng == null) return '地区：手动（未设坐标）';
-        return '地区：手动 ' + _manualLat!.toStringAsFixed(2) + ', ' + _manualLng!.toStringAsFixed(2);
+        if (_manualLat == null || _manualLng == null) {
+          return '手动先验（未设坐标）$typeSuffix';
+        }
+        return '手动 ${_manualLat!.toStringAsFixed(1)},${_manualLng!.toStringAsFixed(1)}$typeSuffix';
       case RegionFilterMode.followSettings:
-        return '地区：跟随设置';
+        return '批量优先GPS$typeSuffix';
     }
   }
 
@@ -146,20 +164,51 @@ class _BatchIdScreenState extends State<BatchIdScreen>
       context,
       RegionSetting(
         mode: _regionMode,
-        presetId: _regionPresetId,
         manualLat: _manualLat,
         manualLng: _manualLng,
+        manualWeek: _manualWeek,
+        priorType: _priorType,
       ),
     );
     if (chosen != null && mounted) {
       setState(() {
         _regionMode = chosen.mode;
-        _regionPresetId = chosen.presetId;
+        _priorType = chosen.priorType;
         _manualLat = chosen.manualLat;
         _manualLng = chosen.manualLng;
+        _manualWeek = chosen.manualWeek;
       });
       _applyRegionToController();
       await _saveRegion();
+    }
+  }
+
+  Future<BatchRecord?> _reanalyzeWithLocation(
+    BatchRecord record,
+    double? lat,
+    double? lng,
+    int? week,
+    GeoPriorType priorType,
+    bool clearLocationPrior,
+  ) async {
+    try {
+      final updated = await _controller.reanalyzePhoto(
+        record,
+        overrideLat: lat,
+        overrideLng: lng,
+        overrideWeek: week,
+        overridePriorType: priorType,
+        clearLocationPrior: clearLocationPrior,
+      );
+      if (mounted) setState(() {});
+      return updated;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('重新识别失败：$e')),
+        );
+      }
+      return null;
     }
   }
 
@@ -214,7 +263,6 @@ class _BatchIdScreenState extends State<BatchIdScreen>
         builder: (_) => LiveCameraScreen(
           threshold: _threshold,
           regionMode: _regionMode,
-          regionPresetId: _regionPresetId,
           manualLat: _manualLat,
           manualLng: _manualLng,
         ),
@@ -379,16 +427,25 @@ class _BatchIdScreenState extends State<BatchIdScreen>
                 _RecordsList(
                   records: store?.records.reversed.toList() ?? const [],
                   threshold: _threshold,
+                  initialPriorType: _priorType,
+                  initialWeek: _manualWeek,
+                  onReanalyzeWithLocation: _reanalyzeWithLocation,
                   emptyHint: '点右下角选择多张照片和多段录音，或打开实时取景。\n照片走 OSEA 图像模型，录音走 BirdNET。',
                 ),
                 _GroupedList(
                   groups: _speciesGroups(store),
                   threshold: _threshold,
+                  initialPriorType: _priorType,
+                  initialWeek: _manualWeek,
+                  onReanalyzeWithLocation: _reanalyzeWithLocation,
                   emptyHint: '暂无按物种分组的结果',
                 ),
                 _GroupedList(
                   groups: _dateGroups(store),
                   threshold: _threshold,
+                  initialPriorType: _priorType,
+                  initialWeek: _manualWeek,
+                  onReanalyzeWithLocation: _reanalyzeWithLocation,
                   emptyHint: '暂无按日期分组的结果（依赖 EXIF 拍摄时间）',
                 ),
                 _LifeListView(
@@ -398,6 +455,9 @@ class _BatchIdScreenState extends State<BatchIdScreen>
                   records:
                       store?.unidentified(_threshold).reversed.toList() ?? const [],
                   threshold: _threshold,
+                  initialPriorType: _priorType,
+                  initialWeek: _manualWeek,
+                  onReanalyzeWithLocation: _reanalyzeWithLocation,
                   emptyHint: '没有未识别的记录',
                 ),
               ],
@@ -484,10 +544,23 @@ class _RecordsList extends StatelessWidget {
     required this.records,
     required this.emptyHint,
     required this.threshold,
+    required this.initialPriorType,
+    this.initialWeek,
+    required this.onReanalyzeWithLocation,
   });
   final List<BatchRecord> records;
   final String emptyHint;
   final double threshold;
+  final GeoPriorType initialPriorType;
+  final int? initialWeek;
+  final Future<BatchRecord?> Function(
+    BatchRecord record,
+    double? lat,
+    double? lng,
+    int? week,
+    GeoPriorType priorType,
+    bool clearLocationPrior,
+  ) onReanalyzeWithLocation;
 
   @override
   Widget build(BuildContext context) {
@@ -503,8 +576,13 @@ class _RecordsList extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 150),
       itemCount: records.length,
       separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (context, i) =>
-          RecordTile(record: records[i], threshold: threshold),
+      itemBuilder: (context, i) => RecordTile(
+        record: records[i],
+        threshold: threshold,
+        initialPriorType: initialPriorType,
+        initialWeek: initialWeek,
+        onReanalyzeWithLocation: onReanalyzeWithLocation,
+      ),
     );
   }
 }
@@ -514,10 +592,23 @@ class _GroupedList extends StatelessWidget {
     required this.groups,
     required this.emptyHint,
     required this.threshold,
+    required this.initialPriorType,
+    this.initialWeek,
+    required this.onReanalyzeWithLocation,
   });
   final Map<String, List<BatchRecord>> groups;
   final String emptyHint;
   final double threshold;
+  final GeoPriorType initialPriorType;
+  final int? initialWeek;
+  final Future<BatchRecord?> Function(
+    BatchRecord record,
+    double? lat,
+    double? lng,
+    int? week,
+    GeoPriorType priorType,
+    bool clearLocationPrior,
+  ) onReanalyzeWithLocation;
 
   @override
   Widget build(BuildContext context) {
@@ -535,7 +626,13 @@ class _GroupedList extends StatelessWidget {
           child: ExpansionTile(
             title: Text('$key（${items.length}）'),
             children: items
-                .map((r) => RecordTile(record: r, threshold: threshold))
+                .map((r) => RecordTile(
+                      record: r,
+                      threshold: threshold,
+                      initialPriorType: initialPriorType,
+                      initialWeek: initialWeek,
+                      onReanalyzeWithLocation: onReanalyzeWithLocation,
+                    ))
                 .toList(),
           ),
         );
@@ -575,9 +672,26 @@ class _LifeListView extends StatelessWidget {
 /// One record row. Below-threshold or undetected records are titled 未识别;
 /// the model's guess is only shown as a low-confidence candidate.
 class RecordTile extends StatelessWidget {
-  const RecordTile({super.key, required this.record, required this.threshold});
+  const RecordTile({
+    super.key,
+    required this.record,
+    required this.threshold,
+    this.initialPriorType = GeoPriorType.spatiotemporal,
+    this.initialWeek,
+    this.onReanalyzeWithLocation,
+  });
   final BatchRecord record;
   final double threshold;
+  final GeoPriorType initialPriorType;
+  final int? initialWeek;
+  final Future<BatchRecord?> Function(
+    BatchRecord record,
+    double? lat,
+    double? lng,
+    int? week,
+    GeoPriorType priorType,
+    bool clearLocationPrior,
+  )? onReanalyzeWithLocation;
 
   @override
   Widget build(BuildContext context) {
@@ -618,8 +732,13 @@ class RecordTile extends StatelessWidget {
         isThreeLine: true,
         onTap: () => Navigator.of(context).push(
           MaterialPageRoute<void>(
-            builder: (_) =>
-                BatchDetailScreen(record: record, threshold: threshold),
+            builder: (_) => BatchDetailScreen(
+              record: record,
+              threshold: threshold,
+              initialPriorType: initialPriorType,
+              initialWeek: initialWeek,
+              onReanalyzeWithLocation: onReanalyzeWithLocation,
+            ),
           ),
         ),
         trailing: top == null

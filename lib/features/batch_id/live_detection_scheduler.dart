@@ -49,6 +49,10 @@ class LiveDetectionScheduler {
   /// Target active interval (~5 FPS) when a bird is present or scene changes.
   static const int baseIntervalMs = 200;
 
+  /// Relaxed interval (~3.1 FPS) when a stationary bird is locked on cached
+  /// classification with minimal scene motion.
+  static const int stableLockedIntervalMs = 320;
+
   /// Relaxed interval (~2.2 FPS) for static scenes with no recent detections.
   static const int idleIntervalMs = 450;
 
@@ -66,13 +70,19 @@ class LiveDetectionScheduler {
   static const double cooldownDutyFactor = 0.35;
 
   /// Minimum IoU with a cached box to reuse its classification.
-  static const double reuseIouThreshold = 0.80;
+  static const double reuseIouThreshold = 0.72;
 
   /// Minimum top-1 confidence required to cache/reuse a box's classification.
   static const double reuseMinConfidence = 0.65;
 
   /// Maximum consecutive frames a box may reuse cached hits before refreshing.
-  static const int maxReuseFrames = 3;
+  static const int maxReuseFrames = 5;
+
+  /// Weight of the current frame in temporal EMA confidence smoothing.
+  static const double temporalSmoothAlpha = 0.65;
+
+  /// Minimum IoU to associate a box with the previous frame's smoothed hit.
+  static const double temporalMatchIou = 0.45;
 
   static const int _stickyClearAfterMisses = 2;
   static const List<DetectionCascade> _longMissCycle = [
@@ -86,6 +96,7 @@ class LiveDetectionScheduler {
   DetectionCascade? _stickyStage;
   int _stickyMisses = 0;
   final List<_CachedBox> _cache = [];
+  List<BatchDetection> _prevSmoothed = const [];
 
   int get consecutiveMisses => _consecutiveMisses;
   DetectionCascade? get stickyStage => _stickyStage;
@@ -94,12 +105,17 @@ class LiveDetectionScheduler {
   Duration nextMinInterval({
     required double lastFrameMs,
     required bool motionDetected,
+    bool stableLocked = false,
   }) {
     final isIdle =
         !motionDetected &&
         _consecutiveMisses >= idleAfterMisses &&
         _stickyStage == null;
-    final targetMs = isIdle ? idleIntervalMs : baseIntervalMs;
+    final isStableLocked =
+        !motionDetected && stableLocked && _stickyStage == null;
+    final targetMs = isIdle
+        ? idleIntervalMs
+        : (isStableLocked ? stableLockedIntervalMs : baseIntervalMs);
     final cooldownMs = (lastFrameMs * cooldownDutyFactor).round();
     final effectiveMs = math.max(targetMs, cooldownMs).clamp(
       baseIntervalMs,
@@ -273,10 +289,108 @@ class LiveDetectionScheduler {
     }
   }
 
-  /// Clears only the box classification cache (e.g. when the region filter
-  /// changes).
+  /// Applies lightweight temporal EMA smoothing across consecutive frames for
+  /// matched boxes (`IoU >= temporalMatchIou`) to reduce single-frame label
+  /// flicker on live video.
+  List<BatchDetection> smoothDetections(List<BatchDetection> current) {
+    if (current.isEmpty) {
+      _prevSmoothed = const [];
+      return const [];
+    }
+    final prev = _prevSmoothed;
+    final usedPrev = List<bool>.filled(prev.length, false);
+    final out = <BatchDetection>[];
+    const alpha = temporalSmoothAlpha;
+    const invAlpha = 1.0 - alpha;
+
+    for (final det in current) {
+      final currBox = (
+        top: det.top,
+        left: det.left,
+        bottom: det.bottom,
+        right: det.right,
+        score: det.detectorScore,
+      );
+      var bestIdx = -1;
+      var bestIou = 0.0;
+      for (var i = 0; i < prev.length; i++) {
+        if (usedPrev[i]) continue;
+        final p = prev[i];
+        final prevBox = (
+          top: p.top,
+          left: p.left,
+          bottom: p.bottom,
+          right: p.right,
+          score: p.detectorScore,
+        );
+        final iou = OseaImageEngine.boxOverlapMetrics(prevBox, currBox).iou;
+        if (iou >= temporalMatchIou && iou > bestIou) {
+          bestIou = iou;
+          bestIdx = i;
+        }
+      }
+
+      if (bestIdx < 0 || det.hits.isEmpty) {
+        out.add(det);
+        continue;
+      }
+
+      usedPrev[bestIdx] = true;
+      final matchedPrev = prev[bestIdx];
+      final bySpecies = <String, ({BatchSpeciesHit hit, double conf})>{};
+
+      for (final h in det.hits) {
+        bySpecies[h.scientificName] = (hit: h, conf: h.confidence * alpha);
+      }
+      for (final h in matchedPrev.hits) {
+        final existing = bySpecies[h.scientificName];
+        if (existing != null) {
+          bySpecies[h.scientificName] = (
+            hit: existing.hit,
+            conf: existing.conf + h.confidence * invAlpha,
+          );
+        } else {
+          bySpecies[h.scientificName] = (
+            hit: h,
+            conf: h.confidence * invAlpha,
+          );
+        }
+      }
+
+      final blended = bySpecies.values.toList()
+        ..sort((a, b) => b.conf.compareTo(a.conf));
+      final topHits = [
+        for (final entry in blended.take(5))
+          BatchSpeciesHit(
+            scientificName: entry.hit.scientificName,
+            commonNameEn: entry.hit.commonNameEn,
+            commonNameZh: entry.hit.commonNameZh,
+            confidence: entry.conf,
+            modelIndex: entry.hit.modelIndex,
+          ),
+      ];
+      out.add(
+        BatchDetection(
+          left: det.left,
+          top: det.top,
+          right: det.right,
+          bottom: det.bottom,
+          detectorScore: det.detectorScore,
+          hits: topHits,
+          rawHits: det.rawHits,
+        ),
+      );
+    }
+
+    _prevSmoothed = out;
+    return out;
+  }
+
+  /// Clears only the box classification cache and temporal smoothing history
+  /// (e.g. when the region filter changes or the frame is empty).
   void clearClassificationCache() {
     _cache.clear();
+    _prevSmoothed = const [];
   }
 
   /// Resets all scheduler state (e.g. on camera switch).
@@ -285,5 +399,6 @@ class LiveDetectionScheduler {
     _stickyStage = null;
     _stickyMisses = 0;
     _cache.clear();
+    _prevSmoothed = const [];
   }
 }

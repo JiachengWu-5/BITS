@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
 import 'batch_record.dart';
+import 'region_distribution.dart';
 
 class DetectionBoxPainter extends CustomPainter {
   DetectionBoxPainter({
@@ -232,19 +233,189 @@ class DetectionBoxPainter extends CustomPainter {
       oldDelegate.fontSize != fontSize;
 }
 
-class BatchDetailScreen extends ConsumerWidget {
+class BatchDetailScreen extends ConsumerStatefulWidget {
   const BatchDetailScreen({
     super.key,
     required this.record,
     required this.threshold,
+    this.initialPriorType = GeoPriorType.spatiotemporal,
+    this.initialWeek,
+    this.onReanalyzeWithLocation,
   });
 
   final BatchRecord record;
   final double threshold;
+  final GeoPriorType initialPriorType;
+  final int? initialWeek;
+  final Future<BatchRecord?> Function(
+    BatchRecord record,
+    double? lat,
+    double? lng,
+    int? week,
+    GeoPriorType priorType,
+    bool clearLocationPrior,
+  )? onReanalyzeWithLocation;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final r = record;
+  ConsumerState<BatchDetailScreen> createState() => _BatchDetailScreenState();
+}
+
+class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
+  late BatchRecord _record = widget.record;
+  bool _reanalyzing = false;
+
+  Future<void> _pickLocationAndReanalyze() async {
+    final cb = widget.onReanalyzeWithLocation;
+    if (cb == null || _reanalyzing) return;
+    final latCtrl = TextEditingController(
+      text: (_record.regionLatitude ?? _record.latitude)?.toStringAsFixed(4) ??
+          '',
+    );
+    final lngCtrl = TextEditingController(
+      text:
+          (_record.regionLongitude ?? _record.longitude)?.toStringAsFixed(4) ??
+              '',
+    );
+    final weekCtrl = TextEditingController(
+      text: widget.initialWeek?.toString() ?? '',
+    );
+    var selectedType = widget.initialPriorType;
+
+    final action = await showDialog<
+        ({double? lat, double? lng, int? week, GeoPriorType type, bool clear})>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('设置地点与周数'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: latCtrl,
+                  decoration: const InputDecoration(labelText: '纬度'),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  ),
+                ),
+                TextField(
+                  controller: lngCtrl,
+                  decoration: const InputDecoration(labelText: '经度'),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                RadioListTile<GeoPriorType>(
+                  title: const Text('时空先验（地点 + 季节）'),
+                  value: GeoPriorType.spatiotemporal,
+                  groupValue: selectedType,
+                  onChanged: (v) => setLocal(() => selectedType = v!),
+                ),
+                if (selectedType == GeoPriorType.spatiotemporal)
+                  TextField(
+                    controller: weekCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '周数（1–48，留空自动）',
+                    ),
+                    keyboardType: TextInputType.number,
+                  ),
+                RadioListTile<GeoPriorType>(
+                  title: const Text('地区先验（全年分布）'),
+                  value: GeoPriorType.regionOnly,
+                  groupValue: selectedType,
+                  onChanged: (v) => setLocal(() => selectedType = v!),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (
+                  lat: null,
+                  lng: null,
+                  week: null,
+                  type: selectedType,
+                  clear: true,
+                ),
+              ),
+              child: const Text('不加位置先验'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final lat = double.tryParse(latCtrl.text.trim());
+                final lng = double.tryParse(lngCtrl.text.trim());
+                final rawWeek = int.tryParse(weekCtrl.text.trim());
+                final week =
+                    (rawWeek != null && rawWeek >= 1 && rawWeek <= 48)
+                        ? rawWeek
+                        : null;
+                if (lat == null || lng == null) {
+                  Navigator.pop(
+                    ctx,
+                    (
+                      lat: null,
+                      lng: null,
+                      week: null,
+                      type: selectedType,
+                      clear: true,
+                    ),
+                  );
+                  return;
+                }
+                Navigator.pop(
+                  ctx,
+                  (
+                    lat: lat,
+                    lng: lng,
+                    week: week,
+                    type: selectedType,
+                    clear: false,
+                  ),
+                );
+              },
+              child: const Text('重新识别'),
+            ),
+          ],
+        ),
+      ),
+    );
+    latCtrl.dispose();
+    lngCtrl.dispose();
+    weekCtrl.dispose();
+    if (action == null || !mounted) return;
+
+    setState(() => _reanalyzing = true);
+    try {
+      final updated = await cb(
+        _record,
+        action.lat,
+        action.lng,
+        action.week,
+        action.type,
+        action.clear,
+      );
+      if (updated != null && mounted) {
+        setState(() => _record = updated);
+      }
+    } finally {
+      if (mounted) setState(() => _reanalyzing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final r = _record;
+    final threshold = widget.threshold;
     final reason = r.unidentifiedReason(threshold);
     final hit = r.displayHit(threshold);
     final file = File(r.sourcePath);
@@ -252,10 +423,28 @@ class BatchDetailScreen extends ConsumerWidget {
     final thrPct = (threshold * 100).toStringAsFixed(0);
     final hitPct =
         hit == null ? '' : (hit.confidence * 100).toStringAsFixed(1);
+    final canPickLocation = r.sourcePath.isNotEmpty &&
+        file.existsSync() &&
+        widget.onReanalyzeWithLocation != null;
+    final priorSummary = r.regionFilterApplied
+        ? '先验：${r.regionLabel ?? '已启用'}'
+        : '先验：无（未加位置先验）';
     return Scaffold(
       appBar: AppBar(
         title: Text(r.sourceName),
         actions: [
+          if (canPickLocation)
+            IconButton(
+              tooltip: '设置地点/周数重识别',
+              onPressed: _reanalyzing ? null : _pickLocationAndReanalyze,
+              icon: _reanalyzing
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.edit_location_alt_outlined),
+            ),
           if (isPhoto) const DetectionLabelStyleToggleButton(),
         ],
       ),
@@ -297,6 +486,7 @@ class BatchDetailScreen extends ConsumerWidget {
                 if (reason != null && hit != null) '低置信度候选：${hit.displayName} $hitPct%',
                 if (reason == null && hit != null)
                   '${hit.scientificName} · 置信度 $hitPct%',
+                if (isPhoto || r.regionFilterApplied) priorSummary,
                 if (!isPhoto) '门槛 $thrPct%',
                 if (r.captureTime != null) '拍摄 ${r.captureTime}',
               ].join('\n')),

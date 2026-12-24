@@ -38,6 +38,16 @@ class BatchStore {
     await _persist();
   }
 
+  Future<void> replaceRecord(BatchRecord updated) async {
+    final idx = _records.indexWhere((r) => r.id == updated.id);
+    if (idx >= 0) {
+      _records[idx] = updated;
+    } else {
+      _records.add(updated);
+    }
+    await _persist();
+  }
+
   Future<void> clear() async {
     _records.clear();
     await _persist();

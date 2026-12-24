@@ -107,7 +107,8 @@ void main() {
         freshDetections: [initial],
       );
 
-      // Slightly shifted box (high IoU > 0.80) reuses hits 3 times, then refreshes.
+      // Slightly shifted box (high IoU > reuseIouThreshold) reuses hits up to
+      // maxReuseFrames times, then refreshes.
       for (var step = 0; step < LiveDetectionScheduler.maxReuseFrames; step++) {
         final shifted = (
           left: 0.205,
@@ -126,12 +127,12 @@ void main() {
         );
       }
 
-      // 4th frame must re-classify.
-      final p4 = s.partitionForClassification([
+      // Next frame past maxReuseFrames must re-classify.
+      final pNext = s.partitionForClassification([
         (left: 0.205, top: 0.205, right: 0.605, bottom: 0.605, score: 0.92),
       ]);
-      expect(p4.reused, isEmpty);
-      expect(p4.toClassify, hasLength(1));
+      expect(pNext.reused, isEmpty);
+      expect(pNext.toClassify, hasLength(1));
     });
 
     test('does not reuse low-confidence or moved boxes', () {
@@ -152,6 +153,44 @@ void main() {
       ]);
       expect(p.reused, isEmpty);
       expect(p.toClassify, hasLength(2));
+    });
+
+    test('throttles steady-state locked frames to 320 ms when still and wakes on motion', () {
+      final s = LiveDetectionScheduler();
+      expect(
+        s.nextMinInterval(
+          lastFrameMs: 80,
+          motionDetected: false,
+          stableLocked: true,
+        ),
+        const Duration(
+          milliseconds: LiveDetectionScheduler.stableLockedIntervalMs,
+        ),
+      );
+      expect(
+        s.nextMinInterval(
+          lastFrameMs: 80,
+          motionDetected: true,
+          stableLocked: true,
+        ),
+        const Duration(milliseconds: LiveDetectionScheduler.baseIntervalMs),
+      );
+    });
+
+    test('smoothDetections applies EMA blending across matched boxes and resets on clear', () {
+      final s = LiveDetectionScheduler();
+      final f1 = [_det(0.20, 0.20, 0.60, 0.60, clsConf: 0.80)];
+      final out1 = s.smoothDetections(f1);
+      expect(out1.first.confidence, closeTo(0.80, 1e-6));
+
+      final f2 = [_det(0.21, 0.20, 0.61, 0.60, clsConf: 0.40)];
+      final out2 = s.smoothDetections(f2);
+      const alpha = LiveDetectionScheduler.temporalSmoothAlpha;
+      expect(out2.first.confidence, closeTo(alpha * 0.40 + (1 - alpha) * 0.80, 1e-6));
+
+      s.clearClassificationCache();
+      final out3 = s.smoothDetections(f2);
+      expect(out3.first.confidence, closeTo(0.40, 1e-6));
     });
   });
 }

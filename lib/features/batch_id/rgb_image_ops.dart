@@ -90,6 +90,111 @@ Uint8List cropAndResizeRgb(
   return out;
 }
 
+/// Expands a normalized detection box into a square crop with [contextMargin]
+/// padding on each side, clamped to [src], and bilinear-resizes directly into
+/// a packed RGB buffer of size `dstW * dstH * 3`.
+///
+/// Preserves the bird's aspect ratio and adds surrounding context (e.g. tail
+/// tips and beak silhouette) before classification.
+Uint8List cropSquareContextAndResizeRgb(
+  RgbBuffer src, {
+  required double top,
+  required double left,
+  required double bottom,
+  required double right,
+  required int dstW,
+  required int dstH,
+  double contextMargin = 0.15,
+}) {
+  final w = src.width;
+  final h = src.height;
+  final bw = (right - left) * w;
+  final bh = (bottom - top) * h;
+  final cx = (left + right) * 0.5 * w;
+  final cy = (top + bottom) * 0.5 * h;
+  final side = math.max(bw, bh) * (1.0 + 2.0 * contextMargin);
+  final x0 = (cx - side * 0.5).floor().clamp(0, w - 1);
+  final y0 = (cy - side * 0.5).floor().clamp(0, h - 1);
+  final x1 = (cx + side * 0.5).ceil().clamp(x0 + 1, w);
+  final y1 = (cy + side * 0.5).ceil().clamp(y0 + 1, h);
+  final out = Uint8List(dstW * dstH * 3);
+  _blitCropResizeRgb(
+    srcBytes: src.bytes,
+    srcW: w,
+    srcH: h,
+    cropX0: x0,
+    cropY0: y0,
+    cropW: x1 - x0,
+    cropH: y1 - y0,
+    dstBytes: out,
+    dstStrideW: dstW,
+    dstX0: 0,
+    dstY0: 0,
+    dstW: dstW,
+    dstH: dstH,
+  );
+  return out;
+}
+
+/// Letterboxes [src] into a `[targetSize, targetSize]` square canvas padded
+/// with [padValue] (default `114` per YOLO conventions) and writes normalized
+/// `[0, 1]` NCHW float32 values (`[1, 3, targetSize, targetSize]`).
+///
+/// Reuses [outTensor] when provided with the exact required length.
+({Float32List tensor, double scale, double padX, double padY})
+    letterboxRgbToNchw(
+  RgbBuffer src,
+  int targetSize, {
+  Float32List? outTensor,
+  int padValue = 114,
+}) {
+  final scale = math.min(targetSize / src.width, targetSize / src.height);
+  final newW = math.max(1, (src.width * scale).round());
+  final newH = math.max(1, (src.height * scale).round());
+  final padXi = ((targetSize - newW) / 2.0).round();
+  final padYi = ((targetSize - newH) / 2.0).round();
+
+  final planeSize = targetSize * targetSize;
+  final canvas = Uint8List(planeSize * 3);
+  canvas.fillRange(0, canvas.length, padValue);
+
+  _blitCropResizeRgb(
+    srcBytes: src.bytes,
+    srcW: src.width,
+    srcH: src.height,
+    cropX0: 0,
+    cropY0: 0,
+    cropW: src.width,
+    cropH: src.height,
+    dstBytes: canvas,
+    dstStrideW: targetSize,
+    dstX0: padXi,
+    dstY0: padYi,
+    dstW: newW,
+    dstH: newH,
+  );
+
+  final needed = 3 * planeSize;
+  final tensor = (outTensor != null && outTensor.length == needed)
+      ? outTensor
+      : Float32List(needed);
+  const inv255 = 1.0 / 255.0;
+  var si = 0;
+  for (var i = 0; i < planeSize; i++) {
+    tensor[i] = canvas[si] * inv255;
+    tensor[planeSize + i] = canvas[si + 1] * inv255;
+    tensor[2 * planeSize + i] = canvas[si + 2] * inv255;
+    si += 3;
+  }
+
+  return (
+    tensor: tensor,
+    scale: scale,
+    padX: padXi.toDouble(),
+    padY: padYi.toDouble(),
+  );
+}
+
 /// Builds a gray-padded, downscaled copy of [src] in a single output buffer
 /// allocation (resizing [src] directly into the centered inner rectangle).
 ///

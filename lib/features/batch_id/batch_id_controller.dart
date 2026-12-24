@@ -6,7 +6,6 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/constants/app_constants.dart';
 import '../../core/services/asset_pack_service.dart';
@@ -24,6 +23,7 @@ import 'batch_store.dart';
 import 'osea_image_engine.dart';
 import 'region_distribution.dart';
 import 'shared_region.dart';
+import 'visual_geo_prior.dart';
 
 enum BatchIdPhase { idle, loading, running, done, error }
 
@@ -66,14 +66,20 @@ class BatchIdController extends ChangeNotifier {
   Map<String, String> _zhBySci = {};
   ModelConfig? _config;
   OseaImageEngine? _osea;
-  RegionDistribution? _regionDb;
+  VisualGeoPrior? _geoPrior;
   bool _modelsReady = false;
 
-  /// Active region filter for the next / current batch run.
-  RegionFilterMode regionMode = RegionFilterMode.off;
-  String regionPresetId = 'hongkong';
+  /// Active region filter mode and prior type for batch identification.
+  ///
+  /// Batch photos always prefer EXIF GPS when available; when a photo has no
+  /// GPS, no location prior is applied unless the user specifies one for that
+  /// photo via [reanalyzePhoto].
+  RegionFilterMode regionMode = RegionFilterMode.followSettings;
+  GeoPriorType priorType = GeoPriorType.spatiotemporal;
   double? manualRegionLat;
   double? manualRegionLng;
+  /// Optional explicit week-of-year (`1..48`). Null = auto from EXIF/current date.
+  int? manualRegionWeek;
   /// Optional override from the app Location setting (followSettings mode).
   double? settingsLat;
   double? settingsLng;
@@ -115,9 +121,7 @@ class BatchIdController extends ChangeNotifier {
     final osea = OseaImageEngine();
     await osea.load();
     _osea = osea;
-    final regionDb = RegionDistribution();
-    await regionDb.ensureOpen();
-    _regionDb = regionDb;
+    _geoPrior ??= VisualGeoPrior();
     _modelsReady = true;
   }
 
@@ -196,59 +200,127 @@ class BatchIdController extends ChangeNotifier {
   }
 
 
-  /// Resolves the filter location for one file: EXIF GPS > configured region.
-  /// Returns null when the region filter is off.
-  Future<({double lat, double lng, String label, Set<int> classes})?> _resolveRegion({
+  /// Resolves the location prior for one batch photo:
+  /// - [forceNoPrior]: returns null (explicitly cleared by user).
+  /// - [overrideLat]/[overrideLng]: per-photo user-selected location.
+  /// - [regionMode] == [RegionFilterMode.off]: returns null.
+  /// - [exifLat]/[exifLng]: photo EXIF GPS location.
+  /// - [regionMode] == [RegionFilterMode.manual] with manual lat/lng: user-entered location.
+  /// - Otherwise (no GPS and no manual/override location): returns null.
+  Future<
+      ({
+        double lat,
+        double lng,
+        String label,
+        Map<int, double>? bonuses,
+      })?> _resolveRegion({
     double? exifLat,
     double? exifLng,
+    DateTime? captureTime,
+    double? overrideLat,
+    double? overrideLng,
+    int? overrideWeek,
+    GeoPriorType? overridePriorType,
+    bool forceNoPrior = false,
   }) async {
-    if (regionMode == RegionFilterMode.off) return null;
-    double? lat;
-    double? lng;
-    String label;
-    if (exifLat != null && exifLng != null) {
+    if (forceNoPrior) return null;
+    final double lat;
+    final double lng;
+    final String sourceLabel;
+    final effectiveType = overridePriorType ?? priorType;
+    // Per-photo override wins; otherwise keep the photo's own EXIF capture
+    // date instead of letting a shared manual week overwrite it.
+    final int? effectiveWeekOverride =
+        overrideWeek ?? (captureTime != null ? null : manualRegionWeek);
+    final mLat = manualRegionLat;
+    final mLng = manualRegionLng;
+
+    if (overrideLat != null && overrideLng != null) {
+      lat = overrideLat;
+      lng = overrideLng;
+      sourceLabel = '单张指定';
+    } else if (regionMode == RegionFilterMode.off) {
+      return null;
+    } else if (exifLat != null && exifLng != null) {
       lat = exifLat;
       lng = exifLng;
-      label = '照片GPS';
-    } else if (regionMode == RegionFilterMode.preset) {
-      final preset = kRegionPresets.firstWhere(
-        (e) => e.id == regionPresetId,
-        orElse: () => kRegionPresets.first,
-      );
-      lat = preset.latitude;
-      lng = preset.longitude;
-      label = preset.labelZh;
-    } else if (regionMode == RegionFilterMode.manual) {
-      lat = manualRegionLat;
-      lng = manualRegionLng;
-      label = '手动';
+      sourceLabel = '照片GPS';
+    } else if (regionMode == RegionFilterMode.manual &&
+        mLat != null &&
+        mLng != null) {
+      lat = mLat;
+      lng = mLng;
+      sourceLabel = '手动';
     } else {
-      if (settingsLat != null && settingsLng != null) {
-        lat = settingsLat;
-        lng = settingsLng;
-      } else {
-        final prefs = await SharedPreferences.getInstance();
-        final useGps = prefs.getBool('use_gps') ?? true;
-        if (!useGps) {
-          lat = prefs.getDouble('manual_latitude');
-          lng = prefs.getDouble('manual_longitude');
-        } else {
-          lat = settingsLat;
-          lng = settingsLng;
-        }
-      }
-      label = '跟随设置';
+      return null;
     }
-    if (lat == null || lng == null) return null;
-    final classes = await _regionDb!.classesAt(lat, lng);
-    return (lat: lat, lng: lng, label: label, classes: classes);
+
+    final bonuses = await _geoPrior?.bonusesFor(
+      lat: lat,
+      lng: lng,
+      dateTime: captureTime ?? DateTime.now(),
+      priorType: effectiveType,
+      weekOverride: effectiveWeekOverride,
+    );
+    final typeLabel =
+        effectiveType == GeoPriorType.spatiotemporal ? '时空' : '地区';
+    final weekLabel = (effectiveType == GeoPriorType.spatiotemporal &&
+            effectiveWeekOverride != null &&
+            effectiveWeekOverride >= 1 &&
+            effectiveWeekOverride <= 48)
+        ? '·第$effectiveWeekOverride周'
+        : '';
+    return (
+      lat: lat,
+      lng: lng,
+      label: '$sourceLabel（$typeLabel$weekLabel）',
+      bonuses: bonuses,
+    );
   }
 
-  Future<BatchRecord> _analyzeOne(String path) async {
+  /// Re-identifies a single existing batch photo or audio item with an optional
+  /// user-chosen location, week (`1..48`), and prior type (or clearing it).
+  Future<BatchRecord> reanalyzePhoto(
+    BatchRecord existing, {
+    double? overrideLat,
+    double? overrideLng,
+    int? overrideWeek,
+    GeoPriorType? overridePriorType,
+    bool clearLocationPrior = false,
+  }) async {
+    await ensureStore();
+    await _ensureModels();
+    final updated = await _analyzeOne(
+      existing.sourcePath,
+      preserveId: existing.id,
+      overrideLat: clearLocationPrior ? null : overrideLat,
+      overrideLng: clearLocationPrior ? null : overrideLng,
+      overrideWeek: clearLocationPrior ? null : overrideWeek,
+      overridePriorType: overridePriorType,
+      forceNoPrior: clearLocationPrior,
+    );
+    await store!.replaceRecord(updated);
+    final runIdx = lastRun.indexWhere((r) => r.id == updated.id);
+    if (runIdx >= 0) {
+      lastRun[runIdx] = updated;
+    }
+    notifyListeners();
+    return updated;
+  }
+
+  Future<BatchRecord> _analyzeOne(
+    String path, {
+    String? preserveId,
+    double? overrideLat,
+    double? overrideLng,
+    int? overrideWeek,
+    GeoPriorType? overridePriorType,
+    bool forceNoPrior = false,
+  }) async {
     final name = p.basename(path);
     final lower = name.toLowerCase();
     final meta = await BatchMediaMeta.fromFile(path);
-    final id = generateUuidV4();
+    final id = preserveId ?? generateUuidV4();
     final now = DateTime.now();
     try {
       if (_isImage(lower)) {
@@ -256,8 +328,15 @@ class BatchIdController extends ChangeNotifier {
         final region = await _resolveRegion(
           exifLat: meta.latitude,
           exifLng: meta.longitude,
+          captureTime: meta.captureTime,
+          overrideLat: overrideLat,
+          overrideLng: overrideLng,
+          overrideWeek: overrideWeek,
+          overridePriorType: overridePriorType,
+          forceNoPrior: forceNoPrior,
         );
-        _osea!.allowedClasses = region?.classes;
+        _osea!.allowedClasses = null;
+        _osea!.classPriorBonuses = region?.bonuses;
         try {
           final result = await _osea!.identify(bytes);
           return recordFromImageResult(
@@ -269,28 +348,43 @@ class BatchIdController extends ChangeNotifier {
             captureTime: meta.captureTime,
             latitude: meta.latitude,
             longitude: meta.longitude,
-            regionFilterApplied: region != null,
+            regionFilterApplied: region != null && region.bonuses != null,
             regionLatitude: region?.lat,
             regionLongitude: region?.lng,
             regionLabel: region?.label,
-            regionSpeciesCount: region?.classes.length,
+            regionSpeciesCount: region?.bonuses?.length,
           );
         } finally {
           _osea!.allowedClasses = null;
+          _osea!.classPriorBonuses = null;
         }
       }
       if (_isAudio(lower)) {
-        final hits = await _analyzeAudio(path);
+        final effectiveType = overridePriorType ?? priorType;
+        final effectiveWeek = overrideWeek ?? manualRegionWeek;
+        final audioRes = await _analyzeAudio(
+          path,
+          overrideLat: overrideLat,
+          overrideLng: overrideLng,
+          overrideWeek: effectiveWeek,
+          overridePriorType: effectiveType,
+          forceNoPrior: forceNoPrior,
+        );
         return BatchRecord(
           id: id,
           sourcePath: path,
           sourceName: name,
           kind: BatchMediaKind.audio,
           analyzedAt: now,
-          topHits: hits,
+          topHits: audioRes.hits,
           captureTime: meta.captureTime,
           latitude: meta.latitude,
           longitude: meta.longitude,
+          regionFilterApplied: audioRes.applied,
+          regionLatitude: audioRes.lat,
+          regionLongitude: audioRes.lng,
+          regionLabel: audioRes.label,
+          regionSpeciesCount: audioRes.speciesCount,
         );
       }
       return BatchRecord(
@@ -319,7 +413,22 @@ class BatchIdController extends ChangeNotifier {
     }
   }
 
-  Future<List<BatchSpeciesHit>> _analyzeAudio(String path) async {
+  Future<
+      ({
+        List<BatchSpeciesHit> hits,
+        bool applied,
+        double? lat,
+        double? lng,
+        String? label,
+        int? speciesCount,
+      })> _analyzeAudio(
+    String path, {
+    double? overrideLat,
+    double? overrideLng,
+    int? overrideWeek,
+    GeoPriorType? overridePriorType,
+    bool forceNoPrior = false,
+  }) async {
     final config = _config!;
     final model = _audioModel!;
     final windowSec = config.inference.defaultWindowSeconds;
@@ -373,10 +482,51 @@ class BatchIdController extends ChangeNotifier {
       if (start > end) start = end;
     }
 
-    // Shared region setting: soft boost for regional bird species.
-    final regionNames = regionMode == RegionFilterMode.off
-        ? null
-        : await RegionSoundPrior.loadForSavedRegion();
+    // Shared/override region & week prior: soft boost for expected birds.
+    final effectiveType = overridePriorType ?? priorType;
+    final weekLabel = (effectiveType == GeoPriorType.spatiotemporal &&
+            overrideWeek != null &&
+            overrideWeek >= 1 &&
+            overrideWeek <= 48)
+        ? '·第$overrideWeek周'
+        : '';
+    final typeLabel =
+        effectiveType == GeoPriorType.spatiotemporal ? '时空' : '地区';
+
+    Set<String>? regionNames;
+    double? usedLat;
+    double? usedLng;
+    String? usedLabel;
+    if (!forceNoPrior) {
+      if (overrideLat != null && overrideLng != null) {
+        usedLat = overrideLat;
+        usedLng = overrideLng;
+        usedLabel = '单张指定（$typeLabel$weekLabel）';
+        regionNames = await RegionSoundPrior.loadForLocation(
+          lat: overrideLat,
+          lng: overrideLng,
+          week: overrideWeek,
+          priorType: effectiveType,
+        );
+      } else if (regionMode == RegionFilterMode.manual &&
+          manualRegionLat != null &&
+          manualRegionLng != null) {
+        usedLat = manualRegionLat;
+        usedLng = manualRegionLng;
+        usedLabel = '手动（$typeLabel$weekLabel）';
+        regionNames = await RegionSoundPrior.loadForLocation(
+          lat: manualRegionLat!,
+          lng: manualRegionLng!,
+          week: overrideWeek,
+          priorType: effectiveType,
+        );
+      } else if (regionMode != RegionFilterMode.off) {
+        regionNames = await RegionSoundPrior.loadForSavedRegion();
+        if (regionNames != null) {
+          usedLabel = '跟随设置（$typeLabel$weekLabel）';
+        }
+      }
+    }
     if (regionNames != null) {
       for (final idx in best.keys.toList()) {
         final sp = _labels[idx];
@@ -405,7 +555,7 @@ class BatchIdController extends ChangeNotifier {
         }
       }
     }
-    return picked.map((e) {
+    final hits = picked.map((e) {
       final sp = _labels[e.key];
       return BatchSpeciesHit(
         scientificName: sp.scientificName,
@@ -416,6 +566,14 @@ class BatchIdController extends ChangeNotifier {
         className: sp.className,
       );
     }).toList();
+    return (
+      hits: hits,
+      applied: regionNames != null,
+      lat: usedLat,
+      lng: usedLng,
+      label: regionNames != null ? usedLabel : null,
+      speciesCount: regionNames?.length,
+    );
   }
 
   /// Builds a photo record from an OSEA result (shared by batch and live camera).
@@ -492,7 +650,7 @@ class BatchIdController extends ChangeNotifier {
   void dispose() {
     _audioModel?.dispose();
     _osea?.dispose();
-    _regionDb?.close();
+    _geoPrior?.dispose();
     super.dispose();
   }
 }
