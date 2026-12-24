@@ -6,12 +6,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
 import 'annotated_photo_export.dart';
+import 'annotated_photo_fullscreen.dart';
 import 'batch_location_dialog.dart';
 import 'batch_record.dart';
-import 'detection_box_painter.dart';
+import 'photo_with_boxes.dart';
 import 'region_distribution.dart';
 
 export 'detection_box_painter.dart';
+export 'photo_with_boxes.dart';
 
 class BatchDetailScreen extends ConsumerStatefulWidget {
   const BatchDetailScreen({
@@ -34,7 +36,8 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     int? week,
     GeoPriorType priorType,
     bool clearLocationPrior,
-  )? onReanalyzeWithLocation;
+  )?
+  onReanalyzeWithLocation;
 
   @override
   ConsumerState<BatchDetailScreen> createState() => _BatchDetailScreenState();
@@ -57,14 +60,12 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
         showConfidence: choice.showConfidence,
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已保存到本机：${saved.location}')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('已保存到本机：${saved.location}')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('保存失败：$e')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('保存失败：$e')));
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
@@ -76,10 +77,11 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     final action = await showBatchLocationDialog(
       context,
       initialLat:
-          (_record.regionLatitude ?? _record.latitude)?.toStringAsFixed(4) ?? '',
+          (_record.regionLatitude ?? _record.latitude)?.toStringAsFixed(4) ??
+          '',
       initialLng:
           (_record.regionLongitude ?? _record.longitude)?.toStringAsFixed(4) ??
-              '',
+          '',
       initialWeek: widget.initialWeek?.toString() ?? '',
       initialPriorType: widget.initialPriorType,
     );
@@ -112,9 +114,9 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     final file = File(r.sourcePath);
     final isPhoto = r.kind == BatchMediaKind.photo;
     final thrPct = (threshold * 100).toStringAsFixed(0);
-    final hitPct =
-        hit == null ? '' : (hit.confidence * 100).toStringAsFixed(1);
-    final canPickLocation = r.sourcePath.isNotEmpty &&
+    final hitPct = hit == null ? '' : (hit.confidence * 100).toStringAsFixed(1);
+    final canPickLocation =
+        r.sourcePath.isNotEmpty &&
         file.existsSync() &&
         widget.onReanalyzeWithLocation != null;
     final priorSummary = r.regionFilterApplied
@@ -161,12 +163,19 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                 color: Colors.black,
                 child: r.sourcePath.isNotEmpty && file.existsSync()
                     ? GestureDetector(
+                        key: const Key('batch-detail-annotated-photo'),
+                        onTap: () => openAnnotatedPhotoFullscreen(
+                          context,
+                          path: r.sourcePath,
+                          detections: r.detections,
+                          threshold: 0.0,
+                        ),
                         onLongPress: canExportAnnotatedPhoto(r)
                             ? () => promptSaveAnnotatedPhoto(
-                                  context,
-                                  record: r,
-                                  style: ref.read(detectionLabelStyleProvider),
-                                )
+                                context,
+                                record: r,
+                                style: ref.read(detectionLabelStyleProvider),
+                              )
                             : null,
                         child: PhotoWithBoxes(
                           path: r.sourcePath,
@@ -176,8 +185,10 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                         ),
                       )
                     : const Center(
-                        child: Text('原文件已不在本机',
-                            style: TextStyle(color: Colors.white)),
+                        child: Text(
+                          '原文件已不在本机',
+                          style: TextStyle(color: Colors.white),
+                        ),
                       ),
               ),
             ),
@@ -191,17 +202,22 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                     : Icons.help_outline,
                 color: reason == null ? Colors.green : Colors.orange,
               ),
-              title: Text(reason == null
-                  ? (hit?.displayName ?? '已识别')
-                  : '未识别（${reason.labelZh}）'),
-              subtitle: Text([
-                if (reason != null && hit != null) '低置信度候选：${hit.displayName} $hitPct%',
-                if (reason == null && hit != null)
-                  '${hit.scientificName} · 置信度 $hitPct%',
-                if (isPhoto || r.regionFilterApplied) priorSummary,
-                if (!isPhoto) '门槛 $thrPct%',
-                if (r.captureTime != null) '拍摄 ${r.captureTime}',
-              ].join('\n')),
+              title: Text(
+                reason == null
+                    ? (hit?.displayName ?? '已识别')
+                    : '未识别（${reason.labelZh}）',
+              ),
+              subtitle: Text(
+                [
+                  if (reason != null && hit != null)
+                    '低置信度候选：${hit.displayName} $hitPct%',
+                  if (reason == null && hit != null)
+                    '${hit.scientificName} · 置信度 $hitPct%',
+                  if (isPhoto || r.regionFilterApplied) priorSummary,
+                  if (!isPhoto) '门槛 $thrPct%',
+                  if (r.captureTime != null) '拍摄 ${r.captureTime}',
+                ].join('\n'),
+              ),
             ),
           ),
           if (isPhoto && r.detections.isNotEmpty) ...[
@@ -219,106 +235,24 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
           if (isPhoto && r.birdDetected == false) ...[
             const Padding(
               padding: EdgeInsets.fromLTRB(4, 12, 4, 4),
-              child: Text('未检测到鸟，归入未识别。',
-                  style: TextStyle(fontWeight: FontWeight.bold)),
+              child: Text(
+                '未检测到鸟，归入未识别。',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
             ),
             for (final h in r.topHits.take(3)) HitTile(hit: h),
           ],
           if (!isPhoto) ...[
             const Padding(
               padding: EdgeInsets.fromLTRB(4, 12, 4, 4),
-              child: Text('候选（按 BirdNET 置信度）',
-                  style: TextStyle(fontWeight: FontWeight.bold)),
+              child: Text(
+                '候选（按 BirdNET 置信度）',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
             ),
             for (final h in r.topHits) HitTile(hit: h),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class PhotoWithBoxes extends ConsumerStatefulWidget {
-  const PhotoWithBoxes({
-    super.key,
-    required this.path,
-    required this.detections,
-    required this.threshold,
-  });
-
-  final String path;
-  final List<BatchDetection> detections;
-  final double threshold;
-
-  @override
-  ConsumerState<PhotoWithBoxes> createState() => _PhotoWithBoxesState();
-}
-
-class _PhotoWithBoxesState extends ConsumerState<PhotoWithBoxes> {
-  late ImageProvider _provider = FileImage(File(widget.path));
-  Size? _size;
-  ImageStream? _stream;
-  late final ImageStreamListener _listener = ImageStreamListener((info, _) {
-    if (!mounted) return;
-    setState(() {
-      _size = Size(
-        info.image.width.toDouble(),
-        info.image.height.toDouble(),
-      );
-    });
-  });
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _stream?.removeListener(_listener);
-    _stream = _provider.resolve(createLocalImageConfiguration(context));
-    _stream!.addListener(_listener);
-  }
-
-  @override
-  void didUpdateWidget(covariant PhotoWithBoxes oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path) {
-      _provider = FileImage(File(widget.path));
-      _size = null;
-      _stream?.removeListener(_listener);
-      _stream = _provider.resolve(createLocalImageConfiguration(context));
-      _stream!.addListener(_listener);
-    }
-  }
-
-  @override
-  void dispose() {
-    _stream?.removeListener(_listener);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final size = _size;
-    final labelStyle = ref.watch(detectionLabelStyleProvider);
-    return InteractiveViewer(
-      maxScale: 6,
-      child: Center(
-        child: size == null
-            ? Image(image: _provider, fit: BoxFit.contain)
-            : AspectRatio(
-                aspectRatio: size.width / size.height,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Image(image: _provider, fit: BoxFit.fill),
-                    CustomPaint(
-                      painter: DetectionBoxPainter(
-                        detections: widget.detections,
-                        threshold: widget.threshold,
-                        style: labelStyle,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
       ),
     );
   }
@@ -343,12 +277,14 @@ class _DetectionTile extends StatelessWidget {
     final det = (d.detectorScore * 100).toStringAsFixed(0);
     return Card(
       child: ExpansionTile(
-        leading: Icon(Icons.crop_free, color: ok ? Colors.green : Colors.orange),
-        title: Text(
-            '框 $index：${d.bestHit?.displayName ?? '鸟'} $conf%${ok ? '' : ' · 未识别'}'),
-        subtitle: Text(
-          '检测 $det% · 框 [${d.boxString.replaceAll(' ', ', ')}]',
+        leading: Icon(
+          Icons.crop_free,
+          color: ok ? Colors.green : Colors.orange,
         ),
+        title: Text(
+          '框 $index：${d.bestHit?.displayName ?? '鸟'} $conf%${ok ? '' : ' · 未识别'}',
+        ),
+        subtitle: Text('检测 $det% · 框 [${d.boxString.replaceAll(' ', ', ')}]'),
         children: [for (final h in d.hits.take(3)) HitTile(hit: h)],
       ),
     );
