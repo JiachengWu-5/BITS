@@ -65,6 +65,7 @@ class MainActivity: FlutterActivity() {
     private var connectivityChannel: ConnectivityChannel? = null
     private var uploadWorkChannel: UploadWorkChannel? = null
     private var gpsChannel: GpsChannel? = null
+    private var gallerySaveChannel: GallerySaveChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Clear audio ACTION_VIEW data before FlutterActivity derives its
@@ -113,11 +114,19 @@ class MainActivity: FlutterActivity() {
 
         // Satellite fixes for Survey tracks; see GpsChannel.kt.
         gpsChannel?.dispose()
+        gallerySaveChannel?.dispose()
         gpsChannel = GpsChannel(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
         // Burns detection boxes and labels into live-camera recordings
         // ("带框和标签" recording choice).
         VideoOverlayBurner(flutterEngine.dartExecutor.binaryMessenger)
+
+        // Saves annotated identification photos into Pictures/BITS.
+        gallerySaveChannel?.dispose()
+        gallerySaveChannel = GallerySaveChannel(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_DESCRIPTION_CHANNEL).setMethodCallHandler { call, result ->
             if (call.method == "getInfo") {
@@ -460,6 +469,8 @@ class MainActivity: FlutterActivity() {
         ttsChannel = null
         gpsChannel?.dispose()
         gpsChannel = null
+        gallerySaveChannel?.dispose()
+        gallerySaveChannel = null
         aruNotificationIntentChannel = null
         quickActionIntentChannel = null
         sharedMediaChannel = null

@@ -1,8 +1,11 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../shared/providers/detection_label_style_provider.dart';
+import 'annotated_photo_export.dart';
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_photo_location.dart';
@@ -20,14 +23,14 @@ import 'shared_region.dart';
 const double kDefaultBatchThreshold = 0.5;
 const String _thresholdKey = 'batch_id_confidence_threshold';
 
-class BatchIdScreen extends StatefulWidget {
+class BatchIdScreen extends ConsumerStatefulWidget {
   const BatchIdScreen({super.key});
 
   @override
-  State<BatchIdScreen> createState() => _BatchIdScreenState();
+  ConsumerState<BatchIdScreen> createState() => _BatchIdScreenState();
 }
 
-class _BatchIdScreenState extends State<BatchIdScreen>
+class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
     with SingleTickerProviderStateMixin {
   late final BatchIdController _controller;
   late final TabController _tabs;
@@ -332,6 +335,62 @@ class _BatchIdScreenState extends State<BatchIdScreen>
     await _controller.analyzePaths(paths);
   }
 
+  Future<void> _exportAnnotatedPhotos() async {
+    final store = _controller.store;
+    if (store == null) return;
+    final photos = annotatedPhotosForExport(store.records);
+    if (photos.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('没有可导出的标注照片')),
+      );
+      return;
+    }
+    final choice = await showAnnotatedPhotoExportDialog(
+      context,
+      photoCount: photos.length,
+    );
+    if (choice == null || !mounted) return;
+
+    var saved = 0;
+    Object? lastError;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 16),
+            Expanded(child: Text('正在保存标注图…')),
+          ],
+        ),
+      ),
+    );
+    try {
+      final style = ref.read(detectionLabelStyleProvider);
+      for (final record in photos) {
+        try {
+          await exportAnnotatedPhoto(
+            record: record,
+            style: style,
+            showConfidence: choice.showConfidence,
+          );
+          saved++;
+        } catch (e) {
+          lastError = e;
+        }
+      }
+    } finally {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+    }
+    if (!mounted) return;
+    final msg = lastError == null
+        ? '已保存 $saved 张标注图到本机相册 Pictures/BITS'
+        : '已保存 $saved 张，部分失败：$lastError';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
   Future<void> _exportCsv() async {
     final store = _controller.store;
     if (store == null || store.records.isEmpty) return;
@@ -385,6 +444,14 @@ class _BatchIdScreenState extends State<BatchIdScreen>
             tooltip: '导出 CSV',
             onPressed: store == null || store.records.isEmpty ? null : _exportCsv,
             icon: const Icon(Icons.ios_share),
+          ),
+          IconButton(
+            tooltip: '保存标注图',
+            onPressed: store == null ||
+                    annotatedPhotosForExport(store.records).isEmpty
+                ? null
+                : _exportAnnotatedPhotos,
+            icon: const Icon(Icons.save_alt),
           ),
           IconButton(
             tooltip: '清空记录',

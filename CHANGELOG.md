@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Annotated identification photos can be saved to the phone gallery (`Pictures/BITS`). Export uses the current label style, including 雷霆大字, and can hide confidence percentages.
 - Batch photo details and region settings can fill latitude and longitude with **使用当前位置**, an offline place list, or the map picker. Manual coordinate entry remains.
 - Before batch identification or live camera identification starts, the app asks whether to allow querying the phone's current time and location. If allowed, the default spatiotemporal prior uses that time and location unless a photo has its own EXIF time or GPS, or the user assigned a location or week. If declined, the phone location is not queried and photos without GPS keep no location prior.
 
