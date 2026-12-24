@@ -160,11 +160,20 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
               child: Container(
                 color: Colors.black,
                 child: r.sourcePath.isNotEmpty && file.existsSync()
-                    ? PhotoWithBoxes(
-                        path: r.sourcePath,
-                        detections: r.detections,
-                        // Photos: no confidence cutoff in the combined pipeline.
-                        threshold: 0.0,
+                    ? GestureDetector(
+                        onLongPress: canExportAnnotatedPhoto(r)
+                            ? () => promptSaveAnnotatedPhoto(
+                                  context,
+                                  record: r,
+                                  style: ref.read(detectionLabelStyleProvider),
+                                )
+                            : null,
+                        child: PhotoWithBoxes(
+                          path: r.sourcePath,
+                          detections: r.detections,
+                          // Photos: no confidence cutoff in the combined pipeline.
+                          threshold: 0.0,
+                        ),
                       )
                     : const Center(
                         child: Text('原文件已不在本机',

@@ -2,13 +2,17 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:birdnet_live/features/batch_id/annotated_photo_export.dart';
+import 'package:birdnet_live/features/batch_id/batch_id_screen.dart';
 import 'package:birdnet_live/features/batch_id/batch_record.dart';
 import 'package:birdnet_live/features/batch_id/detection_box_painter.dart';
+import 'package:birdnet_live/shared/providers/app_providers.dart';
 import 'package:birdnet_live/shared/providers/detection_label_style_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:shared_preferences/shared_preferences.dart';
 
 BatchDetection _box({
   double left = 0.15,
@@ -343,5 +347,50 @@ void main() {
 
     expect(choice, isNotNull);
     expect(choice!.showConfidence, isFalse);
+  });
+
+  testWidgets('long-pressing an annotated result offers saving it locally', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    late Directory dir;
+    late File photo;
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('bits_export_press_');
+      photo = File('${dir.path}/bird.jpg')..writeAsBytesSync(_solidJpeg());
+    });
+    addTearDown(() => dir.delete(recursive: true));
+    final record = BatchRecord(
+      id: 'press',
+      kind: BatchMediaKind.photo,
+      sourcePath: photo.path,
+      sourceName: 'bird.jpg',
+      analyzedAt: DateTime.utc(2026, 12, 24),
+      topHits: [_box().bestHit!],
+      detections: [_box()],
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
+        child: MaterialApp(
+          home: Scaffold(
+            body: RecordTile(record: record, threshold: 0.5),
+          ),
+        ),
+      ),
+    );
+
+    await tester.longPress(find.byType(RecordTile));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.text('保存带标注的图片到本地'), findsOneWidget);
+    await tester.tap(find.text('保存带标注的图片到本地'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('保存标注图'), findsOneWidget);
+    expect(find.text('隐藏置信度'), findsOneWidget);
   });
 }

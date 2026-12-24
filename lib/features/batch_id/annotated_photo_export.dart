@@ -190,6 +190,63 @@ Future<String> _invokeGallerySave(Uint8List bytes, String fileName) async {
   return location;
 }
 
+/// Long-press menu: one action that allows saving the annotated photo locally.
+Future<bool> showAnnotatedPhotoSaveSheet(BuildContext context) async {
+  final chosen = await showModalBottomSheet<bool>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.save_alt),
+            title: const Text('保存带标注的图片到本地'),
+            onTap: () => Navigator.pop(ctx, true),
+          ),
+        ],
+      ),
+    ),
+  );
+  return chosen == true;
+}
+
+/// Shows the long-press save action, then the hide-confidence dialog, then
+/// writes the annotated photo to the gallery.
+Future<void> promptSaveAnnotatedPhoto(
+  BuildContext context, {
+  required BatchRecord record,
+  required DetectionLabelStyle style,
+  AnnotatedPhotoSaver? saveBytes,
+}) async {
+  if (!canExportAnnotatedPhoto(record)) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('这张照片没有可保存的标注')),
+    );
+    return;
+  }
+  final allow = await showAnnotatedPhotoSaveSheet(context);
+  if (!allow || !context.mounted) return;
+  final choice = await showAnnotatedPhotoExportDialog(context);
+  if (choice == null || !context.mounted) return;
+  try {
+    final saved = await exportAnnotatedPhoto(
+      record: record,
+      style: style,
+      showConfidence: choice.showConfidence,
+      saveBytes: saveBytes,
+    );
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已保存到本机：${saved.location}')),
+    );
+  } catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('保存失败：$e')),
+    );
+  }
+}
+
 Future<AnnotatedPhotoExportChoice?> showAnnotatedPhotoExportDialog(
   BuildContext context, {
   int photoCount = 1,

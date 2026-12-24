@@ -764,7 +764,7 @@ class _LifeListView extends StatelessWidget {
 
 /// One record row. Below-threshold or undetected records are titled 未识别;
 /// the model's guess is only shown as a low-confidence candidate.
-class RecordTile extends StatelessWidget {
+class RecordTile extends ConsumerWidget {
   const RecordTile({
     super.key,
     required this.record,
@@ -787,7 +787,7 @@ class RecordTile extends StatelessWidget {
   )? onReanalyzeWithLocation;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final reason = record.unidentifiedReason(threshold);
     final top = record.displayHit(threshold);
@@ -823,6 +823,13 @@ class RecordTile extends StatelessWidget {
           ].join('\n'),
         ),
         isThreeLine: true,
+        onLongPress: canExportAnnotatedPhoto(record)
+            ? () => promptSaveAnnotatedPhoto(
+                  context,
+                  record: record,
+                  style: ref.read(detectionLabelStyleProvider),
+                )
+            : null,
         onTap: () => Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => BatchDetailScreen(
