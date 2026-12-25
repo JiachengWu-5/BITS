@@ -695,6 +695,13 @@ class OseaImageEngine {
           gammas: gammas,
           computeRawHits: computeRawHits,
         );
+        final quality = computeBirdCropQualityScore(
+          working,
+          top: d.top,
+          left: d.left,
+          bottom: d.bottom,
+          right: d.right,
+        );
         out.add(BatchDetection(
           left: d.left.clamp(0.0, 1.0),
           top: d.top.clamp(0.0, 1.0),
@@ -703,6 +710,10 @@ class OseaImageEngine {
           detectorScore: d.score,
           hits: classified.hits,
           rawHits: classified.rawHits,
+          qualityScore: quality.overall,
+          sharpnessScore: quality.sharpness,
+          exposureScore: quality.exposure,
+          framingScore: quality.framing,
         ));
       }
       final finalOut = deduplicate ? suppressDuplicateDetections(out) : out;

@@ -42,11 +42,13 @@ import '../../shared/widgets/app_help_bottom_sheet.dart';
 import '../../shared/widgets/confirm_destructive.dart';
 import '../audio/audio_capture_service.dart';
 import '../audio/audio_providers.dart';
+import '../batch_id/in_session_photo_id_screen.dart';
 import '../explore/explore_providers.dart';
 import '../explore/widgets/species_info_overlay.dart';
 import '../history/session_library_screen.dart';
 import '../history/session_checkpoint_writer.dart';
 import '../history/session_review_screen.dart';
+import '../history/widgets/detection_photo_sheet.dart';
 import '../inference/advanced_pooling_params.dart';
 import '../recording/recording_service.dart';
 import '../settings/settings_screen.dart';
@@ -886,6 +888,57 @@ class _PointCountLiveScreenState extends ConsumerState<PointCountLiveScreen>
     );
   }
 
+  Future<void> _capturePhotoObservation() async {
+    if (!mounted) return;
+    final session = _liveController.session;
+    if (session == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+
+    final result = await Navigator.of(context).push<InSessionPhotoIdResult>(
+      MaterialPageRoute(
+        builder: (_) => InSessionPhotoIdScreen(
+          sessionId: session.id,
+          latitude: session.latitude,
+          longitude: session.longitude,
+          statusBannerText: '定点计数录音正在后台运行',
+          sessionStart: session.startTime,
+          existingDetections: session.detections,
+        ),
+        fullscreenDialog: true,
+      ),
+    );
+    if (result == null || result.hits.isEmpty || !mounted) return;
+
+    final taxonomy = ref.read(taxonomyServiceProvider).value;
+    final speciesLocale = ref.read(effectiveSpeciesLocaleProvider);
+    final added = <DetectionRecord>[];
+    for (final hit in result.hits) {
+      final localizedName =
+          taxonomy?.lookup(hit.scientificName)?.commonNameForLocale(
+            speciesLocale,
+          ) ??
+          hit.commonName;
+      final rec = _liveController.addManualDetection(
+        scientificName: hit.scientificName,
+        commonName: localizedName,
+        confidence: hit.confidence,
+        evidence: DetectionEvidence.seen,
+        userSpecified: hit.userSpecified,
+        photoPath: result.photoPath,
+      );
+      if (rec != null) added.add(rec);
+    }
+    if (added.isEmpty || !mounted) return;
+    setState(() {});
+    messenger.hideCurrentSnackBar();
+    final msg = added.length == 1
+        ? '已拍下并记入定点计数：${added.first.commonName} (${(added.first.confidence * 100).round()}%)'
+        : '已拍下并记入定点计数：${added.length} 个鸟种';
+    messenger.showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
+  }
+
   Widget _buildBody(
     BuildContext context,
     ThemeData theme,
@@ -912,6 +965,7 @@ class _PointCountLiveScreenState extends ConsumerState<PointCountLiveScreen>
             : _started
             ? _confirmStopEarly
             : () => Navigator.of(context).pop(),
+        onCapturePhoto: isActive ? _capturePhotoObservation : null,
       ),
     );
     final progressBar = ValueListenableBuilder<Duration>(
@@ -955,6 +1009,13 @@ class _PointCountLiveScreenState extends ConsumerState<PointCountLiveScreen>
               ref,
               scientificName: detection.scientificName,
               commonName: detection.commonName,
+            );
+          },
+          onPhotoTap: (detection) {
+            showDetectionPhotoSheet(
+              context,
+              detection: detection,
+              session: _liveController.session,
             );
           },
         ),
@@ -1021,12 +1082,14 @@ class _CountdownStatusBar extends StatelessWidget {
     required this.totalDuration,
     required this.liveState,
     required this.onStop,
+    this.onCapturePhoto,
   });
 
   final Duration remaining;
   final Duration totalDuration;
   final LiveState liveState;
   final VoidCallback? onStop;
+  final VoidCallback? onCapturePhoto;
 
   @override
   Widget build(BuildContext context) {
@@ -1103,6 +1166,21 @@ class _CountdownStatusBar extends StatelessWidget {
                     ),
             ),
           ),
+
+          if (onCapturePhoto != null)
+            IconButton(
+              icon: Icon(
+                AppIcons.photoCamera,
+                size: 20,
+                color: theme.colorScheme.onSurface.withAlpha(200),
+              ),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+              onPressed: onCapturePhoto,
+              tooltip: l10n.localeName.startsWith('zh')
+                  ? '拍照识鸟'
+                  : 'Take photo & ID',
+            ),
 
           IconButton(
             icon: Icon(

@@ -81,6 +81,7 @@ import '../../shared/utils/weather_format.dart';
 import '../../shared/widgets/app_help_bottom_sheet.dart';
 import '../../shared/widgets/confirm_destructive.dart';
 import '../../shared/widgets/detection_evidence_badge.dart';
+import '../../shared/widgets/map_source_picker.dart';
 import '../../shared/widgets/stat_chip.dart';
 import '../explore/explore_providers.dart';
 import '../explore/widgets/species_info_overlay.dart';
@@ -96,6 +97,7 @@ import 'session_map_screen.dart';
 import 'services/share_file_params.dart';
 import 'widgets/clip_player_sheet.dart';
 import 'widgets/detection_actions.dart';
+import 'widgets/detection_photo_sheet.dart';
 import 'widgets/voice_memo_overlay.dart';
 import '../settings/settings_screen.dart';
 import '../survey/survey_gps_tracker.dart';
@@ -2598,6 +2600,7 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
     final exportFormats = config.formats;
     final includeAudio = config.includeAudio;
     final shareAudioAsWav = config.shareAudioAsWav;
+    final shareAudioAsMp3 = config.shareAudioAsMp3;
     final includeHtmlReport = config.includeHtmlReport;
     final includeAppMetadata = config.includeAppMetadata;
     final taxonomy = ref.read(taxonomyServiceProvider).value;
@@ -2622,6 +2625,7 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
       formats: exportFormats,
       includeAudio: includeAudio,
       shareAudioAsWav: shareAudioAsWav,
+      shareAudioAsMp3: shareAudioAsMp3,
       taxonomy: taxonomy,
       speciesLocale: speciesLocale,
       clipContextSecondsOverride: clipContextOverride,
@@ -2671,6 +2675,7 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
         formats: config.formats,
         includeAudio: config.includeAudio,
         shareAudioAsWav: config.shareAudioAsWav,
+        shareAudioAsMp3: config.shareAudioAsMp3,
         includeHtmlReport: config.includeHtmlReport,
         includeAppMetadata: config.includeAppMetadata,
         taxonomy: ref.read(taxonomyServiceProvider).value,
@@ -2807,6 +2812,7 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
                 reviewedAt: result.replaceRecord!.reviewedAt,
                 note: result.replaceRecord!.note,
                 voiceMemoPath: result.replaceRecord!.voiceMemoPath,
+                photoPath: result.replaceRecord!.photoPath,
                 latitude: result.replaceRecord!.latitude,
                 longitude: result.replaceRecord!.longitude,
                 altitude: result.replaceRecord!.altitude,
@@ -3337,6 +3343,31 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
   bool _hasPlayableDetectionClip(DetectionRecord detection) {
     final path = detection.audioClipPath;
     return path != null && File(path).existsSync();
+  }
+
+  bool _hasDetectionPhoto(DetectionRecord detection) {
+    final path = detection.photoPath;
+    return path != null && path.isNotEmpty && File(path).existsSync();
+  }
+
+  Future<void> _openPhotoDetection(DetectionRecord detection) async {
+    if (!_hasDetectionPhoto(detection)) return;
+    await showDetectionPhotoSheet(
+      context,
+      detection: detection,
+      session: widget.session,
+      onConfirmChanged: () {
+        if (mounted) setState(() {});
+        _isDirty = true;
+      },
+      onNoteChanged: () {
+        if (mounted) setState(() {});
+        _isDirty = true;
+      },
+      onDelete: () {
+        _deleteDetectionWithUndo(_DetectionCluster([detection]));
+      },
+    );
   }
 
   String _localizedCommonNameForPlayback(
@@ -4111,6 +4142,7 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
             reviewedAt: result.replaceRecord!.reviewedAt,
             note: result.replaceRecord!.note,
             voiceMemoPath: result.replaceRecord!.voiceMemoPath,
+            photoPath: result.replaceRecord!.photoPath,
             latitude: result.replaceRecord!.latitude,
             longitude: result.replaceRecord!.longitude,
             altitude: result.replaceRecord!.altitude,
@@ -4505,6 +4537,35 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
                       widget.session.longitude != null
                   ? LatLng(widget.session.latitude!, widget.session.longitude!)
                   : null,
+              onMarkerTap: (detection) {
+                if (_hasDetectionPhoto(detection) &&
+                    !_hasPlayableDetectionClip(detection)) {
+                  unawaited(_openPhotoDetection(detection));
+                } else if (_hasPlayableDetectionClip(detection)) {
+                  unawaited(
+                    showClipPlayerSheet(
+                      context,
+                      detection: detection,
+                      session: widget.session,
+                      onConfirmChanged: () {
+                        if (mounted) setState(() {});
+                        _isDirty = true;
+                      },
+                      onNoteChanged: () {
+                        if (mounted) setState(() {});
+                        _isDirty = true;
+                      },
+                      onVoiceMemoChanged: () {
+                        if (mounted) setState(() {});
+                        _isDirty = true;
+                      },
+                      onDelete: () => _deleteDetectionWithUndo(
+                        _DetectionCluster([detection]),
+                      ),
+                    ),
+                  );
+                }
+              },
             ),
           ),
         ),
@@ -4803,6 +4864,12 @@ class _SessionReviewScreenState extends ConsumerState<SessionReviewScreen> {
             onEditNoteCluster: _editClusterNote,
             onEditVoiceMemoCluster: _editClusterVoiceMemo,
             onDeleteVoiceMemoCluster: _deleteClusterVoiceMemo,
+            onViewPhotoCluster: (cluster) {
+              final rec = cluster.records
+                  .where(_hasDetectionPhoto)
+                  .firstOrNull;
+              if (rec != null) unawaited(_openPhotoDetection(rec));
+            },
             onShowOnMap: _showDetectionOnMap,
           );
         },
@@ -5147,66 +5214,97 @@ class _FullscreenSurveyMapScreenState
   }
 
   Future<void> _onMarkerTap(DetectionRecord detection) async {
-    // Only play markers whose own clip is still on disk. The map widget
-    // already prefers the audio-bearing record when grouping, so a tap on
-    // a "play badge" marker reaches us here with [audioClipPath] set; a
-    // tap on a no-audio marker is a silent no-op.
-    final path = detection.audioClipPath;
-    if (path == null || !File(path).existsSync()) return;
+    bool hasClip(DetectionRecord d) {
+      final p = d.audioClipPath;
+      return p != null && File(p).existsSync();
+    }
+
+    bool hasPhoto(DetectionRecord d) {
+      final p = d.photoPath;
+      return p != null && p.isNotEmpty && File(p).existsSync();
+    }
+
+    final detHasClip = hasClip(detection);
+    final detHasPhoto = hasPhoto(detection);
+    if (!detHasClip && !detHasPhoto) return;
 
     setState(() => _highlight = detection);
 
-    // Build the prev/next neighbors from the *currently filtered* list,
-    // restricted to detections that still have a playable clip on disk
-    // \u2014 otherwise the skip button would open onto an empty sheet.
-    // Ordered by timestamp so "next" / "prev" matches the user's mental
-    // model of stepping forward / backward in time.
-    final playable = _filtered.where((d) {
-      final p = d.audioClipPath;
-      return p != null && File(p).existsSync();
-    }).toList()..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    // Build prev/next neighbors from media-bearing filtered detections.
+    final playable =
+        _filtered.where((d) => hasClip(d) || hasPhoto(d)).toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
     final idx = playable.indexOf(detection);
     final prev = idx > 0 ? playable[idx - 1] : null;
     final next = idx >= 0 && idx < playable.length - 1
         ? playable[idx + 1]
         : null;
 
-    await showClipPlayerSheet(
-      context,
-      detection: detection,
-      session: widget.session,
-      onPrevious: prev == null
-          ? null
-          : () {
-              if (mounted) _onMarkerTap(prev);
-            },
-      onNext: next == null
-          ? null
-          : () {
-              if (mounted) _onMarkerTap(next);
-            },
-      onConfirmChanged: () {
-        // Rebuild this screen so the marker's confirmed badge updates
-        // immediately, then forward to the host so the session is marked
-        // dirty and the inline review screen refreshes on pop.
-        if (mounted) setState(() {});
-        widget.onConfirmChanged?.call();
-      },
-      onNoteChanged: () {
-        if (mounted) setState(() {});
-        widget.onNoteChanged?.call();
-      },
-      onVoiceMemoChanged: () {
-        if (mounted) setState(() {});
-        widget.onVoiceMemoChanged?.call();
-      },
-      onDelete: widget.onDeleteDetection == null
-          ? null
-          : () {
-              widget.onDeleteDetection!(detection);
-              if (mounted) setState(() => _highlight = null);
-            },
-    );
+    if (detHasClip) {
+      await showClipPlayerSheet(
+        context,
+        detection: detection,
+        session: widget.session,
+        onPrevious: prev == null
+            ? null
+            : () {
+                if (mounted) _onMarkerTap(prev);
+              },
+        onNext: next == null
+            ? null
+            : () {
+                if (mounted) _onMarkerTap(next);
+              },
+        onConfirmChanged: () {
+          if (mounted) setState(() {});
+          widget.onConfirmChanged?.call();
+        },
+        onNoteChanged: () {
+          if (mounted) setState(() {});
+          widget.onNoteChanged?.call();
+        },
+        onVoiceMemoChanged: () {
+          if (mounted) setState(() {});
+          widget.onVoiceMemoChanged?.call();
+        },
+        onDelete: widget.onDeleteDetection == null
+            ? null
+            : () {
+                widget.onDeleteDetection!(detection);
+                if (mounted) setState(() => _highlight = null);
+              },
+      );
+    } else {
+      await showDetectionPhotoSheet(
+        context,
+        detection: detection,
+        session: widget.session,
+        onPrevious: prev == null
+            ? null
+            : () {
+                if (mounted) _onMarkerTap(prev);
+              },
+        onNext: next == null
+            ? null
+            : () {
+                if (mounted) _onMarkerTap(next);
+              },
+        onConfirmChanged: () {
+          if (mounted) setState(() {});
+          widget.onConfirmChanged?.call();
+        },
+        onNoteChanged: () {
+          if (mounted) setState(() {});
+          widget.onNoteChanged?.call();
+        },
+        onDelete: widget.onDeleteDetection == null
+            ? null
+            : () {
+                widget.onDeleteDetection!(detection);
+                if (mounted) setState(() => _highlight = null);
+              },
+      );
+    }
     if (mounted) setState(() => _highlight = null);
   }
 
@@ -5290,6 +5388,7 @@ class _FullscreenSurveyMapScreenState
           ],
         ),
         actions: [
+          const MapSourcePickerButton(),
           if (Platform.isIOS)
             IconButton(
               icon: const Icon(AppIcons.openInNew),

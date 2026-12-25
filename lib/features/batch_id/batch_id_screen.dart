@@ -6,11 +6,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../shared/providers/detection_label_style_provider.dart';
 import 'annotated_photo_export.dart';
+import 'batch_compare_screen.dart';
+import 'batch_culling_helper.dart';
 import 'batch_detail_screen.dart';
+import 'batch_footprint_map_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_photo_location.dart';
 import 'batch_record.dart';
 import 'batch_store.dart';
+import 'batch_summary_poster_screen.dart';
 import 'live_camera_screen.dart';
 import 'phone_query.dart';
 import 'region_distribution.dart';
@@ -48,7 +52,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
   void initState() {
     super.initState();
     _controller = BatchIdController();
-    _tabs = TabController(length: 5, vsync: this);
+    _tabs = TabController(length: 6, vsync: this);
     _controller.addListener(_onChanged);
     _controller.ensureStore();
     _loadThreshold();
@@ -292,6 +296,8 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
         'mp3',
         'm4a',
         'ogg',
+        'mp4',
+        'mov',
       ],
     );
     if (result == null || result.files.isEmpty) return;
@@ -419,6 +425,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
           isScrollable: true,
           tabs: [
             const Tab(text: '结果'),
+            const Tab(text: '连拍选片'),
             const Tab(text: '按物种'),
             const Tab(text: '按日期'),
             const Tab(text: '名录'),
@@ -426,6 +433,35 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: '观鸟足迹地图',
+            onPressed: store == null || store.records.isEmpty
+                ? null
+                : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BatchFootprintMapScreen(
+                          records: store.records,
+                          threshold: _threshold,
+                        ),
+                      ),
+                    ),
+            icon: const Icon(Icons.map_outlined),
+          ),
+          IconButton(
+            tooltip: '生成观鸟总结海报',
+            onPressed: store == null || store.records.isEmpty
+                ? null
+                : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BatchSummaryPosterScreen(
+                          records: store.records,
+                          lifeList: store.lifeList(threshold: _threshold),
+                          threshold: _threshold,
+                        ),
+                      ),
+                    ),
+            icon: const Icon(Icons.auto_awesome_outlined),
+          ),
           IconButton(
             tooltip: _regionLabel,
             onPressed: busy ? null : _editRegion,
@@ -523,7 +559,15 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
-                  emptyHint: '点右下角选择多张照片和多段录音，或打开实时取景。\n照片走 OSEA 图像模型，录音走 BirdNET。',
+                  onToggleFavorite: _controller.toggleFavorite,
+                  onToggleRejected: _controller.toggleRejected,
+                  emptyHint: '点右下角选择多张照片、录音或视频，或打开实时取景。\n照片走 OSEA 图像模型，录音走 BirdNET，视频声画联合识别。',
+                ),
+                _BurstCullingTab(
+                  records: store?.records ?? const [],
+                  threshold: _threshold,
+                  onToggleFavorite: _controller.toggleFavorite,
+                  onToggleRejected: _controller.toggleRejected,
                 ),
                 _GroupedList(
                   groups: _speciesGroups(store),
@@ -531,6 +575,8 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  onToggleFavorite: _controller.toggleFavorite,
+                  onToggleRejected: _controller.toggleRejected,
                   emptyHint: '暂无按物种分组的结果',
                 ),
                 _GroupedList(
@@ -539,6 +585,8 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  onToggleFavorite: _controller.toggleFavorite,
+                  onToggleRejected: _controller.toggleRejected,
                   emptyHint: '暂无按日期分组的结果（依赖 EXIF 拍摄时间）',
                 ),
                 _LifeListView(
@@ -551,6 +599,8 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  onToggleFavorite: _controller.toggleFavorite,
+                  onToggleRejected: _controller.toggleRejected,
                   emptyHint: '没有未识别的记录',
                 ),
               ],
@@ -640,6 +690,8 @@ class _RecordsList extends StatelessWidget {
     required this.initialPriorType,
     this.initialWeek,
     required this.onReanalyzeWithLocation,
+    required this.onToggleFavorite,
+    required this.onToggleRejected,
   });
   final List<BatchRecord> records;
   final String emptyHint;
@@ -654,6 +706,8 @@ class _RecordsList extends StatelessWidget {
     GeoPriorType priorType,
     bool clearLocationPrior,
   ) onReanalyzeWithLocation;
+  final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
+  final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
 
   @override
   Widget build(BuildContext context) {
@@ -675,7 +729,156 @@ class _RecordsList extends StatelessWidget {
         initialPriorType: initialPriorType,
         initialWeek: initialWeek,
         onReanalyzeWithLocation: onReanalyzeWithLocation,
+        onToggleFavorite: onToggleFavorite,
+        onToggleRejected: onToggleRejected,
+        compareCandidates: records,
       ),
+    );
+  }
+}
+
+class _BurstCullingTab extends StatefulWidget {
+  const _BurstCullingTab({
+    required this.records,
+    required this.threshold,
+    required this.onToggleFavorite,
+    required this.onToggleRejected,
+  });
+
+  final List<BatchRecord> records;
+  final double threshold;
+  final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
+  final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
+
+  @override
+  State<_BurstCullingTab> createState() => _BurstCullingTabState();
+}
+
+class _BurstCullingTabState extends State<_BurstCullingTab> {
+  bool _hideRejected = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final groups = groupBurstPhotos(widget.records);
+    if (groups.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            '暂无可分组的连拍照片。\n导入 5 秒内连续拍摄的同鸟种照片后，会自动按清晰度/曝光/构图评分并推荐保留最佳张。',
+            textAlign: TextAlign.center,
+          ),
+        ),
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 150),
+      children: [
+        SwitchListTile(
+          title: const Text('隐藏已标废照片'),
+          value: _hideRejected,
+          onChanged: (v) => setState(() => _hideRejected = v),
+        ),
+        for (final g in groups)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${g.displayName} · 连拍 ${g.records.length} 张',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      if (g.records.length >= 2)
+                        TextButton.icon(
+                          onPressed: () {
+                            final ranked = List<BatchRecord>.of(g.records)
+                              ..sort((a, b) =>
+                                  (b.effectiveQualityScore ?? 0)
+                                      .compareTo(a.effectiveQualityScore ?? 0));
+                            Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) => BatchCompareScreen(
+                                  first: ranked[0],
+                                  second: ranked[1],
+                                  onToggleFavorite: widget.onToggleFavorite,
+                                  onToggleRejected: widget.onToggleRejected,
+                                ),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.compare, size: 18),
+                          label: const Text('对比前2张'),
+                        ),
+                    ],
+                  ),
+                  for (final r in g.records)
+                    if (!_hideRejected || !r.isRejected)
+                      ListTile(
+                        dense: true,
+                        leading: Icon(
+                          r.id == g.recommendedId
+                              ? Icons.workspace_premium
+                              : Icons.photo_outlined,
+                          color: r.id == g.recommendedId ? Colors.amber : null,
+                        ),
+                        title: Text(
+                          '${r.sourceName}'
+                          '${r.id == g.recommendedId ? ' · 推荐保留' : ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          '画质 ${(r.effectiveQualityScore ?? 0).toStringAsFixed(0)}'
+                          ' · 置信 ${(r.top!.confidence * 100).toStringAsFixed(0)}%'
+                          '${r.isFavorite ? ' · 已精选' : ''}'
+                          '${r.isRejected ? ' · 已标废' : ''}',
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              icon: Icon(
+                                r.isFavorite ? Icons.star : Icons.star_border,
+                                color: r.isFavorite ? Colors.amber : null,
+                                size: 20,
+                              ),
+                              onPressed: () => widget.onToggleFavorite(r),
+                            ),
+                            IconButton(
+                              icon: Icon(
+                                r.isRejected
+                                    ? Icons.delete_forever
+                                    : Icons.delete_outline,
+                                color: r.isRejected ? Colors.redAccent : null,
+                                size: 20,
+                              ),
+                              onPressed: () => widget.onToggleRejected(r),
+                            ),
+                          ],
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => BatchDetailScreen(
+                              record: r,
+                              threshold: widget.threshold,
+                              onToggleFavorite: widget.onToggleFavorite,
+                              onToggleRejected: widget.onToggleRejected,
+                              compareCandidates: g.records,
+                            ),
+                          ),
+                        ),
+                      ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -688,6 +891,8 @@ class _GroupedList extends StatelessWidget {
     required this.initialPriorType,
     this.initialWeek,
     required this.onReanalyzeWithLocation,
+    required this.onToggleFavorite,
+    required this.onToggleRejected,
   });
   final Map<String, List<BatchRecord>> groups;
   final String emptyHint;
@@ -702,6 +907,8 @@ class _GroupedList extends StatelessWidget {
     GeoPriorType priorType,
     bool clearLocationPrior,
   ) onReanalyzeWithLocation;
+  final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
+  final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
 
   @override
   Widget build(BuildContext context) {
@@ -725,6 +932,9 @@ class _GroupedList extends StatelessWidget {
                       initialPriorType: initialPriorType,
                       initialWeek: initialWeek,
                       onReanalyzeWithLocation: onReanalyzeWithLocation,
+                      onToggleFavorite: onToggleFavorite,
+                      onToggleRejected: onToggleRejected,
+                      compareCandidates: items,
                     ))
                 .toList(),
           ),
@@ -772,6 +982,9 @@ class RecordTile extends ConsumerWidget {
     this.initialPriorType = GeoPriorType.spatiotemporal,
     this.initialWeek,
     this.onReanalyzeWithLocation,
+    this.onToggleFavorite,
+    this.onToggleRejected,
+    this.compareCandidates = const [],
   });
   final BatchRecord record;
   final double threshold;
@@ -785,15 +998,21 @@ class RecordTile extends ConsumerWidget {
     GeoPriorType priorType,
     bool clearLocationPrior,
   )? onReanalyzeWithLocation;
+  final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
+  final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
+  final List<BatchRecord> compareCandidates;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final reason = record.unidentifiedReason(threshold);
     final top = record.displayHit(threshold);
-    final kindIcon = record.kind == BatchMediaKind.photo
-        ? Icons.photo_outlined
-        : Icons.audiotrack_outlined;
+    final kindIcon = switch (record.kind) {
+      BatchMediaKind.photo => Icons.photo_outlined,
+      BatchMediaKind.audio => Icons.audiotrack_outlined,
+      BatchMediaKind.video => Icons.movie_outlined,
+    };
+    final q = record.effectiveQualityScore;
     final species = record.speciesForGrouping(threshold);
     final title = reason != null
         ? '未识别（${reason.labelZh}）'
@@ -804,7 +1023,9 @@ class RecordTile extends ConsumerWidget {
       child: ListTile(
         leading: Icon(kindIcon,
             color: reason != null ? theme.colorScheme.outline : null),
-        title: Text(title),
+        title: Text(
+          '$title${record.isFavorite ? ' ★' : ''}${record.isRejected ? ' [废]' : ''}',
+        ),
         subtitle: Text(
           [
             record.sourceName,
@@ -813,6 +1034,7 @@ class RecordTile extends ConsumerWidget {
             if (reason == null && top != null) top.scientificName,
             if (reason == null && top != null)
               '置信度 ${(top.confidence * 100).toStringAsFixed(1)}%',
+            if (q != null) '画质 ${q.toStringAsFixed(0)}',
             if (record.kind == BatchMediaKind.photo &&
                 record.detections.length > 1)
               '检测到 ${record.detections.length} 只鸟',
@@ -838,6 +1060,9 @@ class RecordTile extends ConsumerWidget {
               initialPriorType: initialPriorType,
               initialWeek: initialWeek,
               onReanalyzeWithLocation: onReanalyzeWithLocation,
+              onToggleFavorite: onToggleFavorite,
+              onToggleRejected: onToggleRejected,
+              compareCandidates: compareCandidates,
             ),
           ),
         ),

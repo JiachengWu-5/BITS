@@ -29,16 +29,145 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/retry.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/constants/app_constants.dart';
+import '../utils/china_coord_transform.dart';
 
 const String kOpenStreetMapUrlTemplate =
     'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+const String kAmapRoadUrlTemplate =
+    'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=7&x={x}&y={y}&z={z}';
+
+const String kAmapSatelliteUrlTemplate =
+    'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}';
+
+const String kAmapSatelliteOverlayUrlTemplate =
+    'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}';
+
+const String kEsriSatelliteUrlTemplate =
+    'https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+
+/// Selectable basemap tile sources.
+///
+/// Defaults to [amapRoad] so maps load reliably inside Mainland China while
+/// keeping stored GPS tracks, detections, and exports pure WGS-84 via
+/// [china_coord_transform.dart].
+enum MapTileSource {
+  amapRoad(
+    id: 'amap_road',
+    labelZh: '高德地图（中国内地推荐）',
+    labelEn: 'AMap Standard (China)',
+    shortLabelZh: '高德标准',
+    usesGcj02: true,
+    maxNativeZoom: 18,
+    urlTemplate: kAmapRoadUrlTemplate,
+    subdomains: ['1', '2', '3', '4'],
+    overlayUrlTemplate: null,
+    attributions: ['高德地图 (AMap)'],
+  ),
+  amapSatellite(
+    id: 'amap_satellite',
+    labelZh: '高德卫星图（观鸟/野外推荐）',
+    labelEn: 'AMap Satellite (China)',
+    shortLabelZh: '高德卫星',
+    usesGcj02: true,
+    maxNativeZoom: 18,
+    urlTemplate: kAmapSatelliteUrlTemplate,
+    subdomains: ['1', '2', '3', '4'],
+    overlayUrlTemplate: kAmapSatelliteOverlayUrlTemplate,
+    attributions: ['高德卫星影像 (AMap)'],
+  ),
+  osm(
+    id: 'osm',
+    labelZh: 'OpenStreetMap（国际/海外）',
+    labelEn: 'OpenStreetMap (Global)',
+    shortLabelZh: 'OSM',
+    usesGcj02: false,
+    maxNativeZoom: 19,
+    urlTemplate: kOpenStreetMapUrlTemplate,
+    subdomains: [],
+    overlayUrlTemplate: null,
+    attributions: ['OpenStreetMap (ODbL)', 'OpenStreetMap contributors'],
+  ),
+  esriSatellite(
+    id: 'esri_satellite',
+    labelZh: 'Esri 全球卫星图（WGS-84）',
+    labelEn: 'Esri World Imagery (WGS-84)',
+    shortLabelZh: 'Esri 卫星',
+    usesGcj02: false,
+    maxNativeZoom: 18,
+    urlTemplate: kEsriSatelliteUrlTemplate,
+    subdomains: [],
+    overlayUrlTemplate: null,
+    attributions: ['Esri World Imagery'],
+  );
+
+  const MapTileSource({
+    required this.id,
+    required this.labelZh,
+    required this.labelEn,
+    required this.shortLabelZh,
+    required this.usesGcj02,
+    required this.maxNativeZoom,
+    required this.urlTemplate,
+    required this.subdomains,
+    required this.overlayUrlTemplate,
+    required this.attributions,
+  });
+
+  final String id;
+  final String labelZh;
+  final String labelEn;
+  final String shortLabelZh;
+  final bool usesGcj02;
+  final int maxNativeZoom;
+  final String urlTemplate;
+  final List<String> subdomains;
+  final String? overlayUrlTemplate;
+  final List<String> attributions;
+
+  String labelForLocale(String localeName) =>
+      localeName.startsWith('zh') ? labelZh : labelEn;
+
+  static MapTileSource fromId(String? id) {
+    for (final s in MapTileSource.values) {
+      if (s.id == id) return s;
+    }
+    return MapTileSource.amapRoad;
+  }
+}
+
+/// Converts a stored WGS-84 coordinate to the active map source's display CRS.
+LatLng mapDisplayPoint(LatLng wgs, MapTileSource source) =>
+    toMapDisplayLatLng(wgs, usesGcj02: source.usesGcj02);
+
+/// Converts a displayed coordinate (e.g. map tap) back to stored WGS-84.
+LatLng mapWgsPoint(LatLng display, MapTileSource source) =>
+    fromMapDisplayLatLng(display, usesGcj02: source.usesGcj02);
+
+/// Converts visible display camera bounds back to stored WGS-84 bounds.
+LatLngBounds mapWgsBounds(LatLngBounds displayBounds, MapTileSource source) =>
+    fromMapDisplayBounds(displayBounds, usesGcj02: source.usesGcj02);
+
+/// Remaps a displayed camera center seamlessly when toggling between a GCJ-02
+/// source and a WGS-84 source.
+LatLng remapPointBetweenSources(
+  LatLng displayPoint,
+  MapTileSource from,
+  MapTileSource to,
+) {
+  if (from.usesGcj02 == to.usesGcj02) return displayPoint;
+  final wgs = mapWgsPoint(displayPoint, from);
+  return mapDisplayPoint(wgs, to);
+}
 
 const String kOpenStreetMapUserAgent = AppConstants.networkUserAgent;
 
@@ -109,19 +238,59 @@ BuiltInMapCachingProvider osmTileCachingProvider() =>
       overrideFreshAge: kOsmTileFreshAge,
     );
 
-TileLayer buildOpenStreetMapTileLayer() {
-  return TileLayer(
-    urlTemplate: kOpenStreetMapUrlTemplate,
-    userAgentPackageName: AppConstants.packageName,
-    tileProvider: NetworkTileProvider(
-      headers: _openStreetMapTileHeaders(),
-      httpClient: _osmHttpClient(),
-      cachingProvider: osmTileCachingProvider(),
-      silenceExceptions: true,
-    ),
-    evictErrorTileStrategy: EvictErrorTileStrategy.notVisible,
+/// Builds the active tile layer(s) for [source] using the shared HTTP client
+/// and on-disk tile cache. Satellite sources that carry an annotation overlay
+/// (e.g. [MapTileSource.amapSatellite]) return two stacked [TileLayer]s.
+List<TileLayer> buildMapTileLayers(MapTileSource source) {
+  final provider = NetworkTileProvider(
+    headers: _openStreetMapTileHeaders(),
+    httpClient: _osmHttpClient(),
+    cachingProvider: osmTileCachingProvider(),
+    silenceExceptions: true,
   );
+  final layers = <TileLayer>[
+    TileLayer(
+      key: ValueKey('map_tile_${source.id}_base'),
+      urlTemplate: source.urlTemplate,
+      subdomains: source.subdomains,
+      maxNativeZoom: source.maxNativeZoom,
+      userAgentPackageName: AppConstants.packageName,
+      tileProvider: provider,
+      evictErrorTileStrategy: EvictErrorTileStrategy.notVisible,
+    ),
+  ];
+  final overlay = source.overlayUrlTemplate;
+  if (overlay != null) {
+    layers.add(
+      TileLayer(
+        key: ValueKey('map_tile_${source.id}_overlay'),
+        urlTemplate: overlay,
+        subdomains: source.subdomains,
+        maxNativeZoom: source.maxNativeZoom,
+        userAgentPackageName: AppConstants.packageName,
+        tileProvider: NetworkTileProvider(
+          headers: _openStreetMapTileHeaders(),
+          httpClient: _osmHttpClient(),
+          cachingProvider: osmTileCachingProvider(),
+          silenceExceptions: true,
+        ),
+        evictErrorTileStrategy: EvictErrorTileStrategy.notVisible,
+      ),
+    );
+  }
+  return layers;
 }
+
+/// Builds attribution labels matching the active [source].
+List<SourceAttribution> buildMapSourceAttributions(MapTileSource source) => [
+  for (final label in source.attributions)
+    TextSourceAttribution(label, onTap: () {}),
+];
+
+/// Kept for backwards compatibility with single-layer callers.
+TileLayer buildOpenStreetMapTileLayer({
+  MapTileSource source = MapTileSource.amapRoad,
+}) => buildMapTileLayers(source).first;
 
 // ---------------------------------------------------------------------------
 // Public prefetch helpers

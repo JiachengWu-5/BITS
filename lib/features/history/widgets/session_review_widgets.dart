@@ -1467,6 +1467,7 @@ class _SpeciesTile extends ConsumerStatefulWidget {
     required this.onEditNoteCluster,
     required this.onEditVoiceMemoCluster,
     required this.onDeleteVoiceMemoCluster,
+    this.onViewPhotoCluster,
     this.activeCluster,
     this.onPause,
     this.clipOffsetSec = 0.0,
@@ -1525,6 +1526,9 @@ class _SpeciesTile extends ConsumerStatefulWidget {
 
   /// Delete the voice memo attached to the cluster's first record.
   final ValueChanged<_DetectionCluster> onDeleteVoiceMemoCluster;
+
+  /// Open the attached photo viewer for a photo-bearing cluster.
+  final ValueChanged<_DetectionCluster>? onViewPhotoCluster;
   final ValueChanged<DetectionRecord>? onShowOnMap;
 
   /// Called when the user taps the play affordance on a row that is
@@ -1957,6 +1961,17 @@ class _SpeciesTileState extends ConsumerState<_SpeciesTile> {
                                     color: theme.colorScheme.primary,
                                   ),
                                 ),
+                              if (widget.group.allRecords.any(
+                                (r) => r.hasPhoto,
+                              ))
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 4),
+                                  child: Icon(
+                                    AppIcons.photoCamera,
+                                    size: 14,
+                                    color: theme.colorScheme.tertiary,
+                                  ),
+                                ),
                               if (widget.group.allRecords.any((r) => r.hasNote))
                                 Padding(
                                   padding: const EdgeInsets.only(left: 4),
@@ -2098,6 +2113,10 @@ class _SpeciesTileState extends ConsumerState<_SpeciesTile> {
       onEditNote: () => widget.onEditNoteCluster(cluster),
       onEditVoiceMemo: () => widget.onEditVoiceMemoCluster(cluster),
       onDeleteVoiceMemo: () => widget.onDeleteVoiceMemoCluster(cluster),
+      onViewPhoto: widget.onViewPhotoCluster != null &&
+              cluster.records.any((r) => r.hasPhoto)
+          ? () => widget.onViewPhotoCluster!(cluster)
+          : null,
       isSurvey: widget.isSurvey,
       audioAvailable: widget.audioAvailable,
       onShowOnMap: widget.onShowOnMap != null
@@ -2191,6 +2210,7 @@ class _ClusterRow extends ConsumerWidget {
     required this.onEditNote,
     required this.onEditVoiceMemo,
     required this.onDeleteVoiceMemo,
+    this.onViewPhoto,
     this.onPause,
     this.clipOffsetSec = 0.0,
     this.windowSec = 3,
@@ -2226,6 +2246,9 @@ class _ClusterRow extends ConsumerWidget {
 
   /// Removes the voice memo from this cluster's first record.
   final VoidCallback onDeleteVoiceMemo;
+
+  /// Opens the photo viewer when this cluster carries an attached photo.
+  final VoidCallback? onViewPhoto;
 
   /// Pause callback used when this row is currently being played. When
   /// `null`, an active row continues to behave like a re-seek.
@@ -2447,6 +2470,22 @@ class _ClusterRow extends ConsumerWidget {
                       AppIcons.mic,
                       size: 22,
                       color: _reviewPrimary(theme, 180),
+                    ),
+                  ),
+                ),
+              ),
+            if (cluster.records.any((r) => r.hasPhoto) && onViewPhoto != null)
+              Tooltip(
+                message: '查看照片',
+                child: InkWell(
+                  onTap: onViewPhoto,
+                  borderRadius: BorderRadius.circular(24),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Icon(
+                      AppIcons.photoCamera,
+                      size: 22,
+                      color: theme.colorScheme.tertiary,
                     ),
                   ),
                 ),

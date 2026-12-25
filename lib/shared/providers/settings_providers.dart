@@ -11,6 +11,7 @@ import '../../features/inference/advanced_pooling_params.dart';
 import '../../features/inference/species_ignore_filter.dart';
 import '../../features/spectrogram/spectrogram_size.dart';
 import '../../l10n/app_localizations.dart';
+import '../widgets/open_street_map_tile_layer.dart';
 import 'app_providers.dart';
 
 // ---------------------------------------------------------------------------
@@ -692,6 +693,13 @@ final privacyAllowMapProvider =
         privacyAllowReverseGeocodingProvider.notifier,
       );
       return MapPrivacySettingNotifier(prefs, reverseGeocodingNotifier);
+    });
+
+/// Selected basemap tile source (defaults to AMap standard for China access).
+final mapTileSourceProvider =
+    StateNotifierProvider<MapTileSourceNotifier, MapTileSource>((ref) {
+      final prefs = ref.watch(sharedPreferencesProvider);
+      return MapTileSourceNotifier(prefs);
     });
 
 /// Allow weather snapshot fetches via Open-Meteo (api.open-meteo.com).
@@ -1404,5 +1412,18 @@ class MapPrivacySettingNotifier extends BoolSettingNotifier {
     if (value && !wasAllowed) {
       await _reverseGeocodingNotifier.set(true);
     }
+  }
+}
+
+/// Persists the selected [MapTileSource] id in [SharedPreferences].
+class MapTileSourceNotifier extends StateNotifier<MapTileSource> {
+  MapTileSourceNotifier(this._prefs)
+    : super(MapTileSource.fromId(_prefs.getString(PrefKeys.mapTileSource)));
+
+  final SharedPreferences _prefs;
+
+  Future<void> set(MapTileSource source) async {
+    state = source;
+    await _prefs.setString(PrefKeys.mapTileSource, source.id);
   }
 }

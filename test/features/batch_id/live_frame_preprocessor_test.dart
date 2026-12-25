@@ -144,5 +144,25 @@ void main() {
       expect(out.upright.bytes[1], 100);
       expect(out.upright.bytes[2], 100);
     });
+
+    test('caps upright RGB frame to uprightMaxSide while keeping det downscaled', () {
+      final y = Uint8List(1920 * 1080)..fillRange(0, 1920 * 1080, 128);
+      final out = preprocessYuvFrame(
+        YuvFrameInput(
+          width: 1920,
+          height: 1080,
+          rotation: 90,
+          detMaxSide: 320,
+          uprightMaxSide: 960,
+          planes: [y],
+          bytesPerRow: const [1920],
+          bytesPerPixel: const [1],
+        ),
+      );
+      expect(out.upright.width, 540);
+      expect(out.upright.height, 960);
+      expect(out.det.width, 180);
+      expect(out.det.height, 320);
+    });
   });
 }

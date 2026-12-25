@@ -16,18 +16,22 @@ const Set<String> _knownAudioExtensions = {
 Future<String> sharedAudioExtensionForFile(
   File file, {
   bool shareAudioAsWav = false,
+  bool shareAudioAsMp3 = false,
 }) async {
   final sourceExt = await sourceAudioExtensionForFile(file);
   return sharedAudioExtensionForSource(
     sourceExt,
     shareAudioAsWav: shareAudioAsWav,
+    shareAudioAsMp3: shareAudioAsMp3,
   );
 }
 
 String sharedAudioExtensionForSource(
   String sourceExt, {
   bool shareAudioAsWav = false,
+  bool shareAudioAsMp3 = false,
 }) {
+  if (shareAudioAsMp3) return '.mp3';
   final normalized = sourceExt.toLowerCase();
   if (shareAudioAsWav && normalized == '.flac') return '.wav';
   return normalized.isNotEmpty ? normalized : fallbackAudioShareExtension;

@@ -166,6 +166,10 @@ dependencies {
     // packs, and it pulls in play-services-basement and play-services-tasks.
     // Background upload runs (UploadWorker.kt, #284).
     implementation 'androidx.work:work-runtime-ktx:2.10.0'
+
+    // Pure-Java LAME MP3 encoder (LGPL v2.1+, 353 KB, zero transitive deps,
+    // zero network/native code) for optional MP3 audio sharing.
+    implementation 'de.sciss:jump3r:1.0.5'
 }
 
 // ── Strip *.onnx from base module assets when building the App Bundle ──

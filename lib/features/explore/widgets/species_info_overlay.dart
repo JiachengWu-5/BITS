@@ -172,6 +172,7 @@ class _SpeciesInfoSheetState extends ConsumerState<_SpeciesInfoSheet> {
                   children: [
                     SpeciesThumbnailImage(
                       assetImagePath: _detail?.assetImagePath,
+                      networkFallbackUrl: _detail?.imageUrl,
                       fit: BoxFit.contain,
                       filterQuality: FilterQuality.medium,
                     ),
@@ -302,6 +303,45 @@ class _SpeciesInfoSheetState extends ConsumerState<_SpeciesInfoSheet> {
                         ),
                       ),
                     ),
+                ] else ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surfaceContainerHighest.withAlpha(120),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _detail?.displayScientificName ?? widget.scientificName,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontStyle: FontStyle.italic,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (_detail?.birdnetId != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                'BirdNET ID: ${_detail!.birdnetId}',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '当前未安装离线图鉴包，暂无离线文字简介。可在设置中下载离线图鉴，或点击下方 eBird / iNaturalist / Wikipedia 查看完整资料。',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurface.withAlpha(180),
+                              height: 1.4,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ],
 
                 // ── 48-Week Probability Chart ──────────────────────────────

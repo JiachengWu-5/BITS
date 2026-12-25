@@ -20,6 +20,7 @@ import 'package:latlong2/latlong.dart';
 import '../../core/constants/app_constants.dart';
 import '../providers/app_providers.dart';
 import '../providers/settings_providers.dart';
+import 'map_source_picker.dart';
 import 'open_street_map_tile_layer.dart';
 
 /// Full-screen map for picking a location by tapping.
@@ -39,8 +40,16 @@ class MapPickerScreen extends ConsumerStatefulWidget {
 }
 
 class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
+  final MapController _mapController = MapController();
+  bool _mapReady = false;
   LatLng? _picked;
   bool? _hasConsent;
+
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -85,12 +94,33 @@ class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final l10n = AppLocalizations.of(context)!;
-    final center = _picked ?? const LatLng(48.0, 10.0);
+    final mapSource = ref.watch(mapTileSourceProvider);
+    final fallbackCenter = mapSource.usesGcj02
+        ? const LatLng(35.0, 105.0)
+        : const LatLng(48.0, 10.0);
+    final center = _picked ?? fallbackCenter;
+
+    ref.listen<MapTileSource>(mapTileSourceProvider, (prev, next) {
+      if (prev == null || prev.usesGcj02 == next.usesGcj02 || !_mapReady) {
+        return;
+      }
+      final remapped = remapPointBetweenSources(
+        _mapController.camera.center,
+        prev,
+        next,
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _mapReady) {
+          _mapController.move(remapped, _mapController.camera.zoom);
+        }
+      });
+    });
 
     return Scaffold(
       appBar: AppBar(
         title: Text(l10n.mapPickerTitle),
         actions: [
+          const MapSourcePickerButton(),
           if (_picked != null)
             TextButton(
               onPressed: () => Navigator.pop(context, _picked),
@@ -99,26 +129,29 @@ class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
         ],
       ),
       body: _hasConsent == true
-          ? _buildMap(center, theme)
+          ? _buildMap(center, theme, mapSource)
           : _buildConsentPlaceholder(theme, l10n),
     );
   }
 
-  Widget _buildMap(LatLng center, ThemeData theme) {
+  Widget _buildMap(LatLng center, ThemeData theme, MapTileSource mapSource) {
     return FlutterMap(
+      mapController: _mapController,
       options: MapOptions(
-        initialCenter: center,
-        initialZoom: _picked != null ? 10 : 3,
+        initialCenter: mapDisplayPoint(center, mapSource),
+        initialZoom: _picked != null ? 10 : 4,
         minZoom: kOsmMinZoom,
-        onTap: (_, point) => setState(() => _picked = point),
+        onMapReady: () => _mapReady = true,
+        onTap: (_, point) =>
+            setState(() => _picked = mapWgsPoint(point, mapSource)),
       ),
       children: [
-        buildOpenStreetMapTileLayer(),
+        ...buildMapTileLayers(mapSource),
         if (_picked != null)
           MarkerLayer(
             markers: [
               Marker(
-                point: _picked!,
+                point: mapDisplayPoint(_picked!, mapSource),
                 width: 40,
                 height: 40,
                 child: Icon(
@@ -130,10 +163,7 @@ class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
             ],
           ),
         RichAttributionWidget(
-          attributions: [
-            TextSourceAttribution('OpenStreetMap (ODbL)', onTap: () {}),
-            TextSourceAttribution('OpenStreetMap contributors', onTap: () {}),
-          ],
+          attributions: buildMapSourceAttributions(mapSource),
         ),
       ],
     );

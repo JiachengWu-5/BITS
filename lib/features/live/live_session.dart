@@ -542,6 +542,7 @@ class DetectionRecord {
     this.reviewedAt,
     this.note,
     this.voiceMemoPath,
+    this.photoPath,
   });
 
   /// Scientific name of the detected species.
@@ -697,6 +698,15 @@ class DetectionRecord {
   /// Convenience: whether this detection has a voice memo attached.
   bool get hasVoiceMemo => voiceMemoPath != null && voiceMemoPath!.isNotEmpty;
 
+  /// Path to a photo attached to this detection (e.g. captured in-session
+  /// during Survey, Live, or Point Count mode). Lives in the session's
+  /// `recordings/<sessionId>/photos/` directory so it stays portable and is
+  /// cleaned up with the session.
+  String? photoPath;
+
+  /// Convenience: whether this detection has a photo attached.
+  bool get hasPhoto => photoPath != null && photoPath!.isNotEmpty;
+
   /// Scientific name placeholder for unknown / unidentifiable species.
   static const String unknownSpeciesName = 'Unknown species';
 
@@ -769,6 +779,7 @@ class DetectionRecord {
       },
       note: json['note'] as String?,
       voiceMemoPath: json['voiceMemoPath'] as String?,
+      photoPath: json['photoPath'] as String?,
     );
   }
 
@@ -802,6 +813,7 @@ class DetectionRecord {
       'confirmedAt': reviewedAt!.toUtc().toIso8601String(),
     if (hasNote) 'note': note,
     if (hasVoiceMemo) 'voiceMemoPath': voiceMemoPath,
+    if (hasPhoto) 'photoPath': photoPath,
   };
 
   /// Confidence expressed as a percentage string, e.g. "87.3 %".
@@ -1422,6 +1434,7 @@ class LiveSession {
       reviewedAt: r.reviewedAt,
       note: r.note,
       voiceMemoPath: r.voiceMemoPath,
+      photoPath: r.photoPath,
     );
   }
 

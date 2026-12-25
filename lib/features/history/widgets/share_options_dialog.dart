@@ -195,6 +195,9 @@ class ShareOptionsDialog extends StatefulWidget {
 
 class _ShareOptionsDialogState extends State<ShareOptionsDialog> {
   late bool _audio = widget.audioAvailable && widget.initial.includeAudio;
+  late String _audioFormat = widget.initial.shareAudioAsMp3
+      ? 'mp3'
+      : (widget.initial.shareAudioAsWav ? 'wav' : 'original');
   late bool _metadata = widget.initial.includesMetadata;
   bool _shareSheet = true;
   late final Set<String> _destinations = {
@@ -231,9 +234,9 @@ class _ShareOptionsDialogState extends State<ShareOptionsDialog> {
 
   String _audioSubtitle(AppLocalizations l10n) {
     if (!widget.audioAvailable) return l10n.shareOptionsAudioUnavailable;
-    return widget.initial.shareAudioAsWav
-        ? l10n.shareOptionsAudioAsWav
-        : l10n.shareOptionsAudioOriginal;
+    if (_audioFormat == 'mp3') return 'MP3';
+    if (_audioFormat == 'wav') return l10n.shareOptionsAudioAsWav;
+    return l10n.shareOptionsAudioOriginal;
   }
 
   String _metadataSubtitle(AppLocalizations l10n) {
@@ -278,6 +281,31 @@ class _ShareOptionsDialogState extends State<ShareOptionsDialog> {
               ? (v) => setState(() => _audio = v ?? false)
               : null,
         ),
+        if (_audio && widget.audioAvailable)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(56, 0, 16, 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                ChoiceChip(
+                  label: const Text('原格式'),
+                  selected: _audioFormat == 'original',
+                  onSelected: (_) => setState(() => _audioFormat = 'original'),
+                ),
+                ChoiceChip(
+                  label: const Text('WAV'),
+                  selected: _audioFormat == 'wav',
+                  onSelected: (_) => setState(() => _audioFormat = 'wav'),
+                ),
+                ChoiceChip(
+                  label: const Text('MP3'),
+                  selected: _audioFormat == 'mp3',
+                  onSelected: (_) => setState(() => _audioFormat = 'mp3'),
+                ),
+              ],
+            ),
+          ),
         CheckboxListTile(
           secondary: const Icon(AppIcons.listAlt),
           title: SettingHelpTitle(
@@ -446,6 +474,8 @@ class _ShareOptionsDialogState extends State<ShareOptionsDialog> {
                   widget.initial.withChoices(
                     audio: _audio,
                     metadata: _metadata,
+                    shareAudioAsWav: _audioFormat == 'wav',
+                    shareAudioAsMp3: _audioFormat == 'mp3',
                     shareLocally: !widget.showSendTo || _shareSheet,
                     uploadDestinationIds: widget.showSendTo
                         ? Set.unmodifiable(_destinations)

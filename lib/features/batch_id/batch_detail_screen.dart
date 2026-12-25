@@ -1,13 +1,25 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../../shared/providers/detection_label_style_provider.dart';
+import '../../shared/services/media_save_service.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
 import 'annotated_photo_export.dart';
 import 'annotated_photo_fullscreen.dart';
 import 'batch_location_dialog.dart';
+import '../explore/widgets/species_info_overlay.dart';
+import '../history/services/share_file_params.dart';
+import '../recording/audio_decoder.dart';
+import '../recording/native_audio_decoder.dart';
+import '../recording/native_mp3_encoder.dart';
+import '../recording/wav_writer.dart';
+import 'batch_compare_screen.dart';
 import 'batch_record.dart';
 import 'photo_with_boxes.dart';
 import 'region_distribution.dart';
@@ -23,6 +35,9 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     this.initialPriorType = GeoPriorType.spatiotemporal,
     this.initialWeek,
     this.onReanalyzeWithLocation,
+    this.onToggleFavorite,
+    this.onToggleRejected,
+    this.compareCandidates = const [],
   });
 
   final BatchRecord record;
@@ -38,6 +53,9 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     bool clearLocationPrior,
   )?
   onReanalyzeWithLocation;
+  final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
+  final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
+  final List<BatchRecord> compareCandidates;
 
   @override
   ConsumerState<BatchDetailScreen> createState() => _BatchDetailScreenState();
@@ -69,6 +87,146 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
+  }
+  bool _exportingMedia = false;
+
+  Future<void> _saveCurrentFile() async {
+    if (_exportingMedia || _record.sourcePath.isEmpty) return;
+    setState(() => _exportingMedia = true);
+    try {
+      final saved = await MediaSaveService.saveFile(
+        _record.sourcePath,
+        fileName: _record.sourceName,
+        mimeType: mimeTypeForSharedPath(_record.sourcePath),
+        subfolder: 'BITS',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已保存到 $saved')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('保存失败：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _exportingMedia = false);
+    }
+  }
+
+  Future<void> _shareAudioAsMp3() async {
+    if (_exportingMedia || _record.sourcePath.isEmpty) return;
+    setState(() => _exportingMedia = true);
+    File? tmpWav;
+    try {
+      final srcPath = _record.sourcePath;
+      final ext = p.extension(srcPath).toLowerCase();
+      if (ext == '.mp3') {
+        await SharePlus.instance.share(shareParamsForFile(srcPath));
+        return;
+      }
+      final tmp = await getTemporaryDirectory();
+      final outDir = Directory(p.join(tmp.path, 'shared_mp3'));
+      if (!outDir.existsSync()) outDir.createSync(recursive: true);
+      final base = p.basenameWithoutExtension(_record.sourceName);
+      final mp3Path = p.join(outDir.path, '$base.mp3');
+      var wavPath = srcPath;
+      if (ext != '.wav') {
+        final decoded = await AudioDecoder.canDecodeDart(srcPath)
+            ? await AudioDecoder.decodeFile(srcPath)
+            : await NativeAudioDecoder.decodeRange(
+                srcPath,
+                startSample: 0,
+                count: 32000 * 600,
+              );
+        if (decoded.totalSamples == 0) {
+          throw StateError('无法解码音频轨道');
+        }
+        tmpWav = File(p.join(outDir.path, '${base}_src.wav'));
+        await WavWriter.writePcm16File(
+          filePath: tmpWav.path,
+          samples: decoded.samples,
+          sampleRate: decoded.sampleRate,
+        );
+        wavPath = tmpWav.path;
+      }
+      final ok = await NativeMp3Encoder.encodeWavToMp3(
+        wavPath: wavPath,
+        mp3Path: mp3Path,
+      );
+      if (!ok) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('MP3 编码不可用，已按原格式分享')),
+          );
+        }
+        await SharePlus.instance.share(shareParamsForFile(srcPath));
+        return;
+      }
+      await SharePlus.instance.share(shareParamsForFile(mp3Path));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('导出 MP3 失败：$e')),
+      );
+    } finally {
+      if (tmpWav != null) {
+        try {
+          if (await tmpWav.exists()) await tmpWav.delete();
+        } catch (_) {}
+      }
+      if (mounted) setState(() => _exportingMedia = false);
+    }
+  }
+
+  Future<void> _toggleFav() async {
+    final cb = widget.onToggleFavorite;
+    if (cb == null) return;
+    final updated = await cb(_record);
+    if (mounted) setState(() => _record = updated);
+  }
+
+  Future<void> _toggleRej() async {
+    final cb = widget.onToggleRejected;
+    if (cb == null) return;
+    final updated = await cb(_record);
+    if (mounted) setState(() => _record = updated);
+  }
+
+  void _openFullScreen() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _FullScreenPhotoViewer(
+          record: _record,
+          onSave: _saveCurrentFile,
+          onToggleFavorite:
+              widget.onToggleFavorite == null ? null : _toggleFav,
+          onToggleRejected:
+              widget.onToggleRejected == null ? null : _toggleRej,
+        ),
+      ),
+    );
+  }
+
+  void _openCompare() {
+    BatchRecord? other;
+    for (final c in widget.compareCandidates) {
+      if (c.id != _record.id && c.kind == BatchMediaKind.photo) {
+        other = c;
+        break;
+      }
+    }
+    if (other == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BatchCompareScreen(
+          first: _record,
+          second: other!,
+          onToggleFavorite: widget.onToggleFavorite,
+          onToggleRejected: widget.onToggleRejected,
+        ),
+      ),
+    );
   }
 
   Future<void> _pickLocationAndReanalyze() async {
@@ -113,6 +271,7 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     final hit = r.displayHit(threshold);
     final file = File(r.sourcePath);
     final isPhoto = r.kind == BatchMediaKind.photo;
+    final isVideo = r.kind == BatchMediaKind.video;
     final thrPct = (threshold * 100).toStringAsFixed(0);
     final hitPct = hit == null ? '' : (hit.confidence * 100).toStringAsFixed(1);
     final canPickLocation =
@@ -122,10 +281,46 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     final priorSummary = r.regionFilterApplied
         ? '先验：${r.regionLabel ?? '已启用'}'
         : '先验：无（未加位置先验）';
+    final hasOtherCompare = isPhoto &&
+        widget.compareCandidates.any(
+          (c) => c.id != r.id && c.kind == BatchMediaKind.photo,
+        );
+    final primaryDet = r.detections.isEmpty ? null : r.detections.first;
+    final q = r.effectiveQualityScore;
     return Scaffold(
       appBar: AppBar(
         title: Text(r.sourceName),
         actions: [
+          if (widget.onToggleFavorite != null)
+            IconButton(
+              tooltip: r.isFavorite ? '取消精选' : '标记精选',
+              onPressed: _toggleFav,
+              icon: Icon(
+                r.isFavorite ? Icons.star : Icons.star_border,
+                color: r.isFavorite ? Colors.amber : null,
+              ),
+            ),
+          if (widget.onToggleRejected != null)
+            IconButton(
+              tooltip: r.isRejected ? '恢复' : '标记废片',
+              onPressed: _toggleRej,
+              icon: Icon(
+                r.isRejected ? Icons.delete_forever : Icons.delete_outline,
+                color: r.isRejected ? Colors.redAccent : null,
+              ),
+            ),
+          if (r.sourcePath.isNotEmpty && file.existsSync())
+            IconButton(
+              tooltip: '保存到本地',
+              onPressed: _exportingMedia ? null : _saveCurrentFile,
+              icon: _exportingMedia
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.download_outlined),
+            ),
           if (canPickLocation)
             IconButton(
               tooltip: '设置地点/周数重识别',
@@ -191,6 +386,64 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                       ),
               ),
             ),
+          if (isPhoto && r.sourcePath.isNotEmpty && file.existsSync())
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                ActionChip(
+                  avatar: const Icon(Icons.fullscreen, size: 18),
+                  label: const Text('大图 / 鸟体放大'),
+                  onPressed: _openFullScreen,
+                ),
+                if (hasOtherCompare)
+                  ActionChip(
+                    avatar: const Icon(Icons.compare, size: 18),
+                    label: const Text('双图对比'),
+                    onPressed: _openCompare,
+                  ),
+                if (q != null)
+                  Chip(
+                    label: Text(
+                      '画质 ${q.toStringAsFixed(0)}'
+                      '${primaryDet?.sharpnessScore == null ? '' : ' · 清晰 ${primaryDet!.sharpnessScore!.toStringAsFixed(0)}'}'
+                      '${primaryDet?.exposureScore == null ? '' : ' · 曝光 ${primaryDet!.exposureScore!.toStringAsFixed(0)}'}',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          if (!isPhoto && r.sourcePath.isNotEmpty && file.existsSync())
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ActionChip(
+                    avatar: const Icon(Icons.audiotrack, size: 18),
+                    label: const Text('导出 MP3 分享'),
+                    onPressed: _exportingMedia ? null : _shareAudioAsMp3,
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.share_outlined, size: 18),
+                    label: const Text('分享原文件'),
+                    onPressed: _exportingMedia
+                        ? null
+                        : () => SharePlus.instance.share(
+                              shareParamsForFile(r.sourcePath),
+                            ),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.download_outlined, size: 18),
+                    label: const Text('保存到本地'),
+                    onPressed: _exportingMedia ? null : _saveCurrentFile,
+                  ),
+                ],
+              ),
+            ),
           const SizedBox(height: 12),
           Card(
             color: reason == null ? null : Colors.orange.shade50,
@@ -212,11 +465,23 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                     '低置信度候选：${hit.displayName} $hitPct%',
                   if (reason == null && hit != null)
                     '${hit.scientificName} · 置信度 $hitPct%',
-                  if (isPhoto || r.regionFilterApplied) priorSummary,
-                  if (!isPhoto) '门槛 $thrPct%',
+                  if (isVideo) '类型：视频声画联合识别',
+                  if (isPhoto || isVideo || r.regionFilterApplied)
+                    priorSummary,
+                  if (!isPhoto && !isVideo) '门槛 $thrPct%',
                   if (r.captureTime != null) '拍摄 ${r.captureTime}',
+                  if (hit != null) '点击查看图鉴详情',
                 ].join('\n'),
               ),
+              trailing: hit == null ? null : const Icon(Icons.menu_book_outlined),
+              onTap: hit == null
+                  ? null
+                  : () => SpeciesInfoOverlay.show(
+                        context,
+                        ref,
+                        scientificName: hit.scientificName,
+                        commonName: hit.displayName,
+                      ),
             ),
           ),
           if (isPhoto && r.detections.isNotEmpty) ...[
@@ -290,17 +555,133 @@ class _DetectionTile extends StatelessWidget {
   }
 }
 
-class HitTile extends StatelessWidget {
+class _FullScreenPhotoViewer extends StatefulWidget {
+  const _FullScreenPhotoViewer({
+    required this.record,
+    required this.onSave,
+    this.onToggleFavorite,
+    this.onToggleRejected,
+  });
+
+  final BatchRecord record;
+  final Future<void> Function() onSave;
+  final Future<void> Function()? onToggleFavorite;
+  final Future<void> Function()? onToggleRejected;
+
+  @override
+  State<_FullScreenPhotoViewer> createState() => _FullScreenPhotoViewerState();
+}
+
+class _FullScreenPhotoViewerState extends State<_FullScreenPhotoViewer> {
+  bool _zoomToBird = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final r = widget.record;
+    final det = r.detections.isEmpty ? null : r.detections.first;
+    final file = File(r.sourcePath);
+    Widget content;
+    if (!file.existsSync()) {
+      content = const Center(
+        child: Text('原文件已不在本机', style: TextStyle(color: Colors.white)),
+      );
+    } else if (_zoomToBird && det != null) {
+      final cx = ((det.left + det.right) * 0.5) * 2.0 - 1.0;
+      final cy = ((det.top + det.bottom) * 0.5) * 2.0 - 1.0;
+      final boxMax = math.max(det.right - det.left, det.bottom - det.top);
+      final scale = (0.72 / boxMax.clamp(0.12, 0.85)).clamp(1.2, 6.0);
+      content = InteractiveViewer(
+        maxScale: 8,
+        child: Center(
+          child: ClipRect(
+            child: Transform.scale(
+              scale: scale,
+              alignment: Alignment(cx.clamp(-1.0, 1.0), cy.clamp(-1.0, 1.0)),
+              child: Image.file(file, fit: BoxFit.contain),
+            ),
+          ),
+        ),
+      );
+    } else {
+      content = PhotoWithBoxes(
+        path: r.sourcePath,
+        detections: r.detections,
+        threshold: 0.0,
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Text(
+          r.top?.displayName ?? r.sourceName,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          if (det != null)
+            IconButton(
+              tooltip: _zoomToBird ? '恢复全图' : '鸟体 100% 放大',
+              onPressed: () => setState(() => _zoomToBird = !_zoomToBird),
+              icon: Icon(
+                _zoomToBird ? Icons.zoom_out_map : Icons.center_focus_strong,
+              ),
+            ),
+          if (widget.onToggleFavorite != null)
+            IconButton(
+              tooltip: '精选',
+              onPressed: () async {
+                await widget.onToggleFavorite!();
+                if (mounted) setState(() {});
+              },
+              icon: const Icon(Icons.star_outline),
+            ),
+          if (widget.onToggleRejected != null)
+            IconButton(
+              tooltip: '标废',
+              onPressed: () async {
+                await widget.onToggleRejected!();
+                if (mounted) setState(() {});
+              },
+              icon: const Icon(Icons.delete_outline),
+            ),
+          IconButton(
+            tooltip: '保存到相册',
+            onPressed: widget.onSave,
+            icon: const Icon(Icons.download_outlined),
+          ),
+        ],
+      ),
+      body: content,
+    );
+  }
+}
+
+class HitTile extends ConsumerWidget {
   const HitTile({super.key, required this.hit});
   final BatchSpeciesHit hit;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return ListTile(
       dense: true,
       title: Text(hit.displayName + (hit.isNonBird ? '（非鸟类）' : '')),
       subtitle: Text(hit.scientificName),
-      trailing: Text('${(hit.confidence * 100).toStringAsFixed(1)}%'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('${(hit.confidence * 100).toStringAsFixed(1)}%'),
+          const SizedBox(width: 4),
+          const Icon(Icons.chevron_right, size: 18),
+        ],
+      ),
+      onTap: () => SpeciesInfoOverlay.show(
+        context,
+        ref,
+        scientificName: hit.scientificName,
+        commonName: hit.displayName,
+      ),
     );
   }
 }

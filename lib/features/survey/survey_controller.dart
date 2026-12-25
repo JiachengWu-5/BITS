@@ -1097,18 +1097,21 @@ class SurveyController {
     required String commonName,
     DetectionEvidence? evidence,
     bool userSpecified = false,
+    double confidence = 1.0,
+    String? photoPath,
   }) async {
     if (_session == null) return null;
     final gpsPoint = _gpsTracker?.lastPoint;
     final record = DetectionRecord(
       scientificName: scientificName,
       commonName: commonName,
-      confidence: 1.0,
+      confidence: confidence.clamp(0.0, 1.0).toDouble(),
       timestamp: DateTime.now(),
       source: userSpecified
           ? DetectionSource.userSpecified
           : DetectionSource.manual,
       evidence: evidence,
+      photoPath: photoPath,
       latitude: gpsPoint?.latitude ?? _session!.latitude,
       longitude: gpsPoint?.longitude ?? _session!.longitude,
       altitude: gpsPoint == null

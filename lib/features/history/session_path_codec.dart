@@ -89,6 +89,7 @@ void rewriteSessionFilePaths(
       if (item is Map<String, dynamic>) {
         _rewriteStringKey(item, 'audioClipPath', rewrite);
         _rewriteStringKey(item, 'voiceMemoPath', rewrite);
+        _rewriteStringKey(item, 'photoPath', rewrite);
       }
     }
   }

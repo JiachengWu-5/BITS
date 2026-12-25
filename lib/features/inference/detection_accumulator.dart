@@ -332,5 +332,6 @@ DetectionRecord copyDetectionRecord(
     reviewedAt: existing.reviewedAt,
     note: existing.note,
     voiceMemoPath: existing.voiceMemoPath,
+    photoPath: existing.photoPath,
   );
 }

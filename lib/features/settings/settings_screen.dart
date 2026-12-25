@@ -16,6 +16,7 @@ import '../../shared/providers/settings_providers.dart';
 import '../../shared/widgets/content_width_constraint.dart';
 import '../../shared/widgets/inference_rate_limit_note.dart';
 import '../../shared/widgets/map_picker_screen.dart';
+import '../../shared/widgets/map_source_picker.dart';
 import '../about/about_screen.dart';
 import '../batch_id/region_setting_dialog.dart';
 import '../batch_id/shared_region.dart';
@@ -417,6 +418,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ],
       'privacy': [
         l10n.settingsPrivacyAllowMap,
+        l10n.localeName.startsWith('zh') ? '地图源' : 'Map tile source',
         l10n.settingsPrivacyAllowReverseGeocoding,
         l10n.settingsPrivacyAllowWeather,
       ],
@@ -1492,6 +1494,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 onChanged: (v) => ref
                                     .read(privacyAllowMapProvider.notifier)
                                     .set(v),
+                              ),
+                              ListTile(
+                                title: Text(
+                                  l10n.localeName.startsWith('zh')
+                                      ? '地图源'
+                                      : 'Map tile source',
+                                ),
+                                subtitle: Text(
+                                  ref
+                                      .watch(mapTileSourceProvider)
+                                      .labelForLocale(l10n.localeName),
+                                ),
+                                trailing: const Icon(AppIcons.chevronRight),
+                                onTap: () =>
+                                    showMapSourcePickerSheet(context, ref),
                               ),
                               SwitchListTile(
                                 title: SettingHelpTitle(

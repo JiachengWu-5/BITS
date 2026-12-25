@@ -136,6 +136,107 @@ Uint8List cropSquareContextAndResizeRgb(
   return out;
 }
 
+/// Computes a lightweight bird-crop photo quality score (`0..100`) on a
+/// `160x160` crop for burst culling and side-by-side comparison.
+///
+/// Combines:
+/// - **sharpness**: Tenengrad Sobel gradient energy (rewards crisp eyes/feathers)
+/// - **exposure**: penalizes clipped highlights/shadows and flat dark crops
+/// - **framing**: rewards moderate subject coverage and centered composition
+({double overall, double sharpness, double exposure, double framing})
+    computeBirdCropQualityScore(
+  RgbBuffer src, {
+  required double top,
+  required double left,
+  required double bottom,
+  required double right,
+}) {
+  const int size = 160;
+  final rgb = cropAndResizeRgb(
+    src,
+    top: top,
+    left: left,
+    bottom: bottom,
+    right: right,
+    dstW: size,
+    dstH: size,
+  );
+  const int n = size * size;
+  final luma = Float32List(n);
+  var sum = 0.0;
+  var clippedLow = 0;
+  var clippedHigh = 0;
+  var si = 0;
+  for (var i = 0; i < n; i++) {
+    final y = 0.299 * rgb[si] + 0.587 * rgb[si + 1] + 0.114 * rgb[si + 2];
+    luma[i] = y;
+    sum += y;
+    if (y <= 12.0) clippedLow++;
+    if (y >= 245.0) clippedHigh++;
+    si += 3;
+  }
+
+  // Sobel gradient magnitude energy (Tenengrad) for sharpness.
+  var gradSum = 0.0;
+  var gradCount = 0;
+  for (var y = 1; y < size - 1; y++) {
+    final rowM = (y - 1) * size;
+    final row = y * size;
+    final rowP = (y + 1) * size;
+    for (var x = 1; x < size - 1; x++) {
+      final gx = -luma[rowM + x - 1] +
+          luma[rowM + x + 1] -
+          2.0 * luma[row + x - 1] +
+          2.0 * luma[row + x + 1] -
+          luma[rowP + x - 1] +
+          luma[rowP + x + 1];
+      final gy = -luma[rowM + x - 1] -
+          2.0 * luma[rowM + x] -
+          luma[rowM + x + 1] +
+          luma[rowP + x - 1] +
+          2.0 * luma[rowP + x] +
+          luma[rowP + x + 1];
+      gradSum += gx * gx + gy * gy;
+      gradCount++;
+    }
+  }
+  final meanGradEnergy = gradCount > 0 ? gradSum / gradCount : 0.0;
+  // Normalize with a soft log curve tuned so crisp feathers score ~75-95 and
+  // blurry/flat crops score ~10-40.
+  final sharpness = (math.log(1.0 + meanGradEnergy / 800.0) /
+          math.log(1.0 + 18.0) *
+          100.0)
+      .clamp(0.0, 100.0)
+      .toDouble();
+
+  final meanLuma = sum / n;
+  final clipFrac = (clippedLow + clippedHigh) / n;
+  final brightnessPenalty = ((meanLuma - 122.0).abs() / 122.0) * 55.0;
+  final exposure =
+      (100.0 - brightnessPenalty - clipFrac * 110.0).clamp(0.0, 100.0).toDouble();
+
+  final bw = (right - left).clamp(0.0, 1.0);
+  final bh = (bottom - top).clamp(0.0, 1.0);
+  final area = bw * bh;
+  final areaScore = area < 0.04
+      ? (area / 0.04) * 60.0
+      : (area <= 0.65 ? 60.0 + ((area - 0.04) / 0.61) * 40.0 : (100.0 - (area - 0.65) * 80.0));
+  final edgeTouch = (left < 0.01 || top < 0.01 || right > 0.99 || bottom > 0.99)
+      ? 12.0
+      : 0.0;
+  final framing = (areaScore - edgeTouch).clamp(0.0, 100.0).toDouble();
+
+  final overall = (sharpness * 0.55 + exposure * 0.25 + framing * 0.20)
+      .clamp(0.0, 100.0)
+      .toDouble();
+  return (
+    overall: overall,
+    sharpness: sharpness,
+    exposure: exposure,
+    framing: framing,
+  );
+}
+
 /// Letterboxes [src] into a `[targetSize, targetSize]` square canvas padded
 /// with [padValue] (default `114` per YOLO conventions) and writes normalized
 /// `[0, 1]` NCHW float32 values (`[1, 3, targetSize, targetSize]`).

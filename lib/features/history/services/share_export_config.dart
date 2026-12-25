@@ -44,6 +44,7 @@ class ShareExportConfig {
     required this.formats,
     required this.includeAudio,
     this.shareAudioAsWav = false,
+    this.shareAudioAsMp3 = false,
     this.includeHtmlReport = false,
     this.includeAppMetadata = false,
     this.shareLocally = true,
@@ -58,6 +59,7 @@ class ShareExportConfig {
   final Set<String> formats;
   final bool includeAudio;
   final bool shareAudioAsWav;
+  final bool shareAudioAsMp3;
   final bool includeHtmlReport;
   final bool includeAppMetadata;
 
@@ -76,6 +78,7 @@ class ShareExportConfig {
     'formats': formats.toList()..sort(),
     'includeAudio': includeAudio,
     'shareAudioAsWav': shareAudioAsWav,
+    'shareAudioAsMp3': shareAudioAsMp3,
     'includeHtmlReport': includeHtmlReport,
     'includeAppMetadata': includeAppMetadata,
   };
@@ -88,6 +91,7 @@ class ShareExportConfig {
       },
       includeAudio: json['includeAudio'] as bool? ?? false,
       shareAudioAsWav: json['shareAudioAsWav'] as bool? ?? false,
+      shareAudioAsMp3: json['shareAudioAsMp3'] as bool? ?? false,
       includeHtmlReport: json['includeHtmlReport'] as bool? ?? false,
       includeAppMetadata: json['includeAppMetadata'] as bool? ?? false,
     );
@@ -100,28 +104,38 @@ class ShareExportConfig {
   bool get isEmpty => !includeAudio && !includesMetadata;
 
   /// This configuration with [formats] replaced; everything else kept.
-  ShareExportConfig copyWith({Set<String>? formats}) => ShareExportConfig(
+  ShareExportConfig copyWith({
+    Set<String>? formats,
+    bool? shareAudioAsWav,
+    bool? shareAudioAsMp3,
+  }) => ShareExportConfig(
     formats: formats ?? this.formats,
     includeAudio: includeAudio,
-    shareAudioAsWav: shareAudioAsWav,
+    shareAudioAsWav: shareAudioAsWav ?? this.shareAudioAsWav,
+    shareAudioAsMp3: shareAudioAsMp3 ?? this.shareAudioAsMp3,
     includeHtmlReport: includeHtmlReport,
     includeAppMetadata: includeAppMetadata,
     shareLocally: shareLocally,
     uploadDestinationIds: uploadDestinationIds,
   );
 
-  /// Applies the dialog's two choices to this configuration.
+  /// Applies the dialog's choices to this configuration.
   ShareExportConfig withChoices({
     required bool audio,
     required bool metadata,
+    bool? shareAudioAsWav,
+    bool? shareAudioAsMp3,
     bool shareLocally = true,
     Set<String> uploadDestinationIds = const {},
   }) {
+    final effMp3 = shareAudioAsMp3 ?? this.shareAudioAsMp3;
+    final effWav = effMp3 ? false : (shareAudioAsWav ?? this.shareAudioAsWav);
     if (!metadata) {
       return ShareExportConfig(
         formats: const {},
         includeAudio: audio,
-        shareAudioAsWav: shareAudioAsWav,
+        shareAudioAsWav: effWav,
+        shareAudioAsMp3: effMp3,
         shareLocally: shareLocally,
         uploadDestinationIds: uploadDestinationIds,
       );
@@ -129,7 +143,8 @@ class ShareExportConfig {
     return ShareExportConfig(
       formats: includesMetadata ? formats : fallbackFormats,
       includeAudio: audio,
-      shareAudioAsWav: shareAudioAsWav,
+      shareAudioAsWav: effWav,
+      shareAudioAsMp3: effMp3,
       includeHtmlReport: includeHtmlReport,
       includeAppMetadata: includeAppMetadata,
       shareLocally: shareLocally,

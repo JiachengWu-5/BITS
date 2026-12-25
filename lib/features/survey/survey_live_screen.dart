@@ -17,6 +17,7 @@
 // =============================================================================
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -35,9 +36,12 @@ import '../../shared/utils/app_icons.dart';
 import '../../shared/utils/share_sheet.dart';
 import '../../shared/widgets/app_help_bottom_sheet.dart';
 import '../../shared/widgets/confirm_destructive.dart';
+import '../../shared/widgets/map_source_picker.dart';
+import '../../shared/widgets/open_street_map_tile_layer.dart';
 import '../audio/audio_capture_service.dart';
 import '../audio/audio_providers.dart';
 import '../audio/ring_buffer.dart';
+import '../batch_id/in_session_photo_id_screen.dart';
 import '../explore/explore_providers.dart';
 import '../explore/explore_screen.dart';
 import '../explore/widgets/species_info_overlay.dart';
@@ -47,6 +51,7 @@ import '../history/services/detection_sharing_service.dart';
 import '../history/services/share_export_config.dart';
 import '../history/widgets/clip_player_sheet.dart';
 import '../history/widgets/detection_actions.dart';
+import '../history/widgets/detection_photo_sheet.dart';
 import '../history/widgets/share_options_dialog.dart';
 import '../live/live_providers.dart';
 import '../live/live_session.dart';
@@ -292,18 +297,90 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
       ? LatLng(widget.startLatitude!, widget.startLongitude!)
       : null;
 
-  /// Open the clip player for a live detection marker. Shared by the inline
-  /// map tab and the fullscreen map so both surfaces behave identically.
-  /// Returns the sheet's future so callers can refresh once it closes.
+  /// Open the clip player or photo sheet for a live detection marker / row.
+  /// Shared by the inline map tab, the fullscreen map, and the detection list.
   Future<void> _openLiveClipPlayer(DetectionRecord detection) {
-    return showClipPlayerSheet(
-      context,
-      detection: detection,
-      session: ref.read(surveySessionProvider),
-      onConfirmChanged: () {
-        if (mounted) setState(() {});
-      },
-      onDelete: () => _deleteLiveDetectionWithUndo(detection),
+    final session = ref.read(surveySessionProvider);
+    final clipPath = detection.audioClipPath;
+    if (clipPath != null && File(clipPath).existsSync()) {
+      return showClipPlayerSheet(
+        context,
+        detection: detection,
+        session: session,
+        onConfirmChanged: () {
+          if (mounted) setState(() {});
+        },
+        onDelete: () => _deleteLiveDetectionWithUndo(detection),
+      );
+    }
+    if (detection.hasPhoto && File(detection.photoPath!).existsSync()) {
+      return showDetectionPhotoSheet(
+        context,
+        detection: detection,
+        session: session,
+        onConfirmChanged: () {
+          if (mounted) setState(() {});
+        },
+        onDelete: () => _deleteLiveDetectionWithUndo(detection),
+      );
+    }
+    return Future.value();
+  }
+
+  /// Open the mic-safe in-session camera to snap and identify a bird without
+  /// leaving or interrupting the active survey recording or GPS track.
+  Future<void> _capturePhotoObservation() async {
+    if (!mounted) return;
+    final controller = ref.read(surveyControllerProvider);
+    final session = controller.session;
+    if (session == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final gpsPoint = controller.gpsTracker?.lastPoint;
+    final lat = gpsPoint?.latitude ?? session.latitude;
+    final lng = gpsPoint?.longitude ?? session.longitude;
+
+    final result = await Navigator.of(context).push<InSessionPhotoIdResult>(
+      MaterialPageRoute(
+        builder: (_) => InSessionPhotoIdScreen(
+          sessionId: session.id,
+          latitude: lat,
+          longitude: lng,
+          statusBannerText: '录音与轨迹记录正在后台持续运行',
+          sessionStart: session.startTime,
+          existingDetections: session.detections,
+        ),
+        fullscreenDialog: true,
+      ),
+    );
+    if (result == null || result.hits.isEmpty || !mounted) return;
+
+    final taxonomy = ref.read(taxonomyServiceProvider).value;
+    final speciesLocale = ref.read(effectiveSpeciesLocaleProvider);
+    final added = <DetectionRecord>[];
+    for (final hit in result.hits) {
+      final localizedName =
+          taxonomy?.lookup(hit.scientificName)?.commonNameForLocale(
+            speciesLocale,
+          ) ??
+          hit.commonName;
+      final rec = await controller.addManualDetection(
+        scientificName: hit.scientificName,
+        commonName: localizedName,
+        confidence: hit.confidence,
+        evidence: DetectionEvidence.seen,
+        userSpecified: hit.userSpecified,
+        photoPath: result.photoPath,
+      );
+      if (rec != null) added.add(rec);
+    }
+    if (added.isEmpty || !mounted) return;
+    setState(() {});
+    messenger.hideCurrentSnackBar();
+    final msg = added.length == 1
+        ? '已拍下并记入轨迹：${added.first.commonName} (${(added.first.confidence * 100).round()}%)'
+        : '已拍下并记入轨迹：${added.length} 个鸟种';
+    messenger.showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
     );
   }
 
@@ -316,6 +393,7 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
         builder: (_) => _FullscreenLiveSurveyMapScreen(
           fallbackCenter: _mapFallbackCenter,
           onMarkerTap: _openLiveClipPlayer,
+          onCapturePhoto: _capturePhotoObservation,
         ),
       ),
     );
@@ -389,6 +467,13 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
+              leading: const Icon(AppIcons.photoCamera),
+              title: Text(
+                l10n.localeName.startsWith('zh') ? '拍照识鸟' : 'Take photo & ID',
+              ),
+              onTap: () => Navigator.of(ctx).pop('photo'),
+            ),
+            ListTile(
               leading: const Icon(AppIcons.addCircleOutline),
               title: Text(l10n.sessionAddSpecies),
               onTap: () => Navigator.of(ctx).pop('species'),
@@ -403,7 +488,9 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
       ),
     );
     if (!mounted || value == null) return;
-    if (value == 'species') {
+    if (value == 'photo') {
+      await _capturePhotoObservation();
+    } else if (value == 'species') {
       await _addManualObservation();
     } else if (value == 'annotation') {
       await _addNote();
@@ -1161,10 +1248,25 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
         // compete visually with the Stop button in the status bar.
         // Hidden when the survey isn't active so it can't fire mid-finalize.
         floatingActionButton: isActive
-            ? FloatingActionButton.small(
-                onPressed: _showAddMenu,
-                tooltip: l10n.surveyAddMenuTitle,
-                child: const Icon(AppIcons.add),
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  FloatingActionButton.small(
+                    heroTag: 'survey_photo_id_fab',
+                    onPressed: _capturePhotoObservation,
+                    tooltip: l10n.localeName.startsWith('zh')
+                        ? '拍照识鸟'
+                        : 'Take photo & ID',
+                    child: const Icon(AppIcons.photoCamera),
+                  ),
+                  const SizedBox(height: 10),
+                  FloatingActionButton.small(
+                    heroTag: 'survey_add_menu_fab',
+                    onPressed: _showAddMenu,
+                    tooltip: l10n.surveyAddMenuTitle,
+                    child: const Icon(AppIcons.add),
+                  ),
+                ],
               )
             : null,
       ),
@@ -1232,6 +1334,11 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
         // Expand affordance mirroring Session Review's inline map: the
         // minimized map keeps auto-following the current position, the
         // fullscreen one hands panning and zooming to the user.
+        const Positioned(
+          top: 8,
+          right: 48,
+          child: MapSourceOverlayButton(),
+        ),
         Positioned(
           top: 8,
           right: 8,
@@ -1291,6 +1398,7 @@ class _SurveyLiveScreenState extends ConsumerState<SurveyLiveScreen>
               commonName: detection.commonName,
             );
           },
+          onPhotoTap: (detection) => _openLiveClipPlayer(detection),
           // Per-detection actions during a live survey: inline confirm
           // (so reviewers can validate calls as they hear them), share
           // and delete in the overflow. Replace stays a review-only
@@ -1390,6 +1498,7 @@ class _FullscreenLiveSurveyMapScreen extends ConsumerStatefulWidget {
   const _FullscreenLiveSurveyMapScreen({
     required this.onMarkerTap,
     this.fallbackCenter,
+    this.onCapturePhoto,
   });
 
   /// Opens the clip player for a tapped detection. Owned by the live screen
@@ -1398,6 +1507,9 @@ class _FullscreenLiveSurveyMapScreen extends ConsumerStatefulWidget {
 
   /// Where to center before the first GPS fix arrives.
   final LatLng? fallbackCenter;
+
+  /// Optional shortcut to snap a bird photo while viewing the live track map.
+  final Future<void> Function()? onCapturePhoto;
 
   @override
   ConsumerState<_FullscreenLiveSurveyMapScreen> createState() =>
@@ -1430,7 +1542,10 @@ class _FullscreenLiveSurveyMapScreenState
     // Keep the user's zoom when they're already close in; only pull in when
     // they've zoomed out far enough that the position marker would be lost.
     final zoom = _mapController.camera.zoom;
-    _mapController.move(target, zoom < 16 ? 17 : zoom);
+    _mapController.move(
+      mapDisplayPoint(target, ref.read(mapTileSourceProvider)),
+      zoom < 16 ? 17 : zoom,
+    );
   }
 
   @override
@@ -1444,7 +1559,23 @@ class _FullscreenLiveSurveyMapScreenState
     final controller = ref.read(surveyControllerProvider);
 
     return Scaffold(
-      appBar: AppBar(title: Text(l10n.surveyTrackMap)),
+      appBar: AppBar(
+        title: Text(l10n.surveyTrackMap),
+        actions: [
+          const MapSourcePickerButton(),
+          if (widget.onCapturePhoto != null)
+            IconButton(
+              icon: const Icon(AppIcons.photoCamera),
+              tooltip: l10n.localeName.startsWith('zh')
+                  ? '拍照识鸟'
+                  : 'Take photo & ID',
+              onPressed: () async {
+                await widget.onCapturePhoto!();
+                if (mounted) setState(() {});
+              },
+            ),
+        ],
+      ),
       body: SurveyMapWidget(
         mapController: _mapController,
         gpsTrack: controller.gpsTracker?.track ?? const [],

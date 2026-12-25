@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../../core/constants/app_constants.dart';
 import '../../core/services/asset_pack_service.dart';
@@ -24,6 +25,7 @@ import 'batch_store.dart';
 import 'osea_image_engine.dart';
 import 'region_distribution.dart';
 import 'shared_region.dart';
+import 'video_frame_extractor.dart';
 import 'visual_geo_prior.dart';
 
 enum BatchIdPhase { idle, loading, running, done, error }
@@ -408,6 +410,20 @@ class BatchIdController extends ChangeNotifier {
           regionSpeciesCount: audioRes.speciesCount,
         );
       }
+      if (_isVideo(lower)) {
+        return await _analyzeVideo(
+          path,
+          id: id,
+          name: name,
+          now: now,
+          meta: meta,
+          overrideLat: overrideLat,
+          overrideLng: overrideLng,
+          overrideWeek: overrideWeek,
+          overridePriorType: overridePriorType,
+          forceNoPrior: forceNoPrior,
+        );
+      }
       return BatchRecord(
         id: id,
         sourcePath: path,
@@ -423,7 +439,9 @@ class BatchIdController extends ChangeNotifier {
         id: id,
         sourcePath: path,
         sourceName: name,
-        kind: _isAudio(lower) ? BatchMediaKind.audio : BatchMediaKind.photo,
+        kind: _isAudio(lower)
+            ? BatchMediaKind.audio
+            : (_isVideo(lower) ? BatchMediaKind.video : BatchMediaKind.photo),
         analyzedAt: now,
         topHits: const [],
         captureTime: meta.captureTime,
@@ -609,6 +627,168 @@ class BatchIdController extends ChangeNotifier {
     );
   }
 
+  /// Analyzes a video jointly: extracts periodic keyframes for OSEA visual
+  /// detection + runs BirdNET on the video's audio track (when present), then
+  /// merges visual and audio hits into one [BatchMediaKind.video] record.
+  Future<BatchRecord> _analyzeVideo(
+    String path, {
+    required String id,
+    required String name,
+    required DateTime now,
+    required BatchMediaMeta meta,
+    double? overrideLat,
+    double? overrideLng,
+    int? overrideWeek,
+    GeoPriorType? overridePriorType,
+    bool forceNoPrior = false,
+  }) async {
+    final tmp = await getTemporaryDirectory();
+    final frameDir = Directory(p.join(tmp.path, 'batch_video_frames_$id'));
+    final bestBySpecies = <String, BatchSpeciesHit>{};
+    List<BatchDetection> bestDetections = const [];
+    double? bestDetScore;
+    double? bestQuality;
+    bool? anyBirdDetected;
+
+    final region = await _resolveRegion(
+      exifLat: meta.latitude,
+      exifLng: meta.longitude,
+      captureTime: meta.captureTime,
+      overrideLat: overrideLat,
+      overrideLng: overrideLng,
+      overrideWeek: overrideWeek,
+      overridePriorType: overridePriorType,
+      forceNoPrior: forceNoPrior,
+    );
+
+    try {
+      final framePaths = await VideoFrameExtractor.extractFrames(
+        videoPath: path,
+        outDir: frameDir.path,
+        intervalMs: 1000,
+        maxFrames: 15,
+      );
+      _osea!.allowedClasses = null;
+      _osea!.classPriorBonuses = region?.bonuses;
+      try {
+        for (final fp in framePaths) {
+          final bytes = await File(fp).readAsBytes();
+          final res = await _osea!.identify(bytes);
+          if (res.detected) {
+            anyBirdDetected = true;
+            for (final d in res.detections) {
+              final h = d.bestHit;
+              if (h != null) {
+                final prev = bestBySpecies[h.scientificName];
+                if (prev == null || h.confidence > prev.confidence) {
+                  bestBySpecies[h.scientificName] = h;
+                }
+              }
+            }
+            final ds = res.bestDetectorScore ?? 0.0;
+            if (bestDetScore == null || ds > bestDetScore) {
+              bestDetScore = ds;
+              bestDetections = res.detections;
+              bestQuality = _maxQualityScore(res.detections);
+            }
+          } else {
+            anyBirdDetected ??= false;
+          }
+        }
+      } finally {
+        _osea!.allowedClasses = null;
+        _osea!.classPriorBonuses = null;
+      }
+
+      // Also analyze the video's audio track (best-effort; silent videos pass).
+      try {
+        final effectiveType = overridePriorType ?? priorType;
+        final effectiveWeek = overrideWeek ?? manualRegionWeek;
+        final audioRes = await _analyzeAudio(
+          path,
+          overrideLat: overrideLat,
+          overrideLng: overrideLng,
+          overrideWeek: effectiveWeek,
+          overridePriorType: effectiveType,
+          forceNoPrior: forceNoPrior,
+        );
+        for (final h in audioRes.hits) {
+          if (h.isNonBird) continue;
+          final prev = bestBySpecies[h.scientificName];
+          if (prev == null || h.confidence > prev.confidence) {
+            bestBySpecies[h.scientificName] = h;
+          }
+        }
+      } catch (e) {
+        debugPrint('[BatchId] video audio track skipped: $e');
+      }
+    } finally {
+      try {
+        if (await frameDir.exists()) await frameDir.delete(recursive: true);
+      } catch (_) {}
+    }
+
+    final mergedHits = bestBySpecies.values.toList()
+      ..sort((a, b) => b.confidence.compareTo(a.confidence));
+    return BatchRecord(
+      id: id,
+      sourcePath: path,
+      sourceName: name,
+      kind: BatchMediaKind.video,
+      analyzedAt: now,
+      topHits: mergedHits.take(8).toList(),
+      captureTime: meta.captureTime,
+      latitude: meta.latitude,
+      longitude: meta.longitude,
+      detectorScore: bestDetScore,
+      detections: bestDetections,
+      birdDetected: anyBirdDetected,
+      qualityScore: bestQuality,
+      regionFilterApplied: region != null && region.bonuses != null,
+      regionLatitude: region?.lat,
+      regionLongitude: region?.lng,
+      regionLabel: region?.label,
+      regionSpeciesCount: region?.bonuses?.length,
+    );
+  }
+
+  static double? _maxQualityScore(List<BatchDetection> detections) {
+    double? best;
+    for (final d in detections) {
+      final q = d.qualityScore;
+      if (q != null && (best == null || q > best)) best = q;
+    }
+    return best;
+  }
+
+  /// Toggles the user's favorite/keep flag and persists immediately.
+  Future<BatchRecord> toggleFavorite(BatchRecord record) async {
+    await ensureStore();
+    final updated = record.copyWith(
+      isFavorite: !record.isFavorite,
+      isRejected: !record.isFavorite ? false : record.isRejected,
+    );
+    await store!.replaceRecord(updated);
+    final idx = lastRun.indexWhere((r) => r.id == updated.id);
+    if (idx >= 0) lastRun[idx] = updated;
+    notifyListeners();
+    return updated;
+  }
+
+  /// Toggles the user's reject/trash flag and persists immediately.
+  Future<BatchRecord> toggleRejected(BatchRecord record) async {
+    await ensureStore();
+    final updated = record.copyWith(
+      isRejected: !record.isRejected,
+      isFavorite: !record.isRejected ? false : record.isFavorite,
+    );
+    await store!.replaceRecord(updated);
+    final idx = lastRun.indexWhere((r) => r.id == updated.id);
+    if (idx >= 0) lastRun[idx] = updated;
+    notifyListeners();
+    return updated;
+  }
+
   /// Builds a photo record from an OSEA result (shared by batch and live camera).
   static BatchRecord recordFromImageResult(
     OseaImageResult result, {
@@ -649,6 +829,7 @@ class BatchIdController extends ChangeNotifier {
       detectorScore: result.bestDetectorScore,
       detections: result.detections,
       birdDetected: result.detected,
+      qualityScore: _maxQualityScore(result.detections),
       regionFilterApplied: regionFilterApplied,
       regionLatitude: regionLatitude,
       regionLongitude: regionLongitude,
@@ -678,6 +859,9 @@ class BatchIdController extends ChangeNotifier {
       lower.endsWith('.m4a') ||
       lower.endsWith('.ogg') ||
       lower.endsWith('.aac');
+
+  static bool _isVideo(String lower) =>
+      lower.endsWith('.mp4') || lower.endsWith('.mov');
 
   @override
   void dispose() {

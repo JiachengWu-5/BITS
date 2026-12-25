@@ -202,6 +202,42 @@ void main() {
       );
       expect(edgeCrop.length, 8 * 8 * 3);
     });
+
+    test('computeBirdCropQualityScore scores sharp well-exposed crops above flat clipped ones', () {
+      const w = 160;
+      const h = 160;
+      final sharpBytes = Uint8List(w * h * 3);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          final i = (y * w + x) * 3;
+          final v = ((x ~/ 4 + y ~/ 4) % 2 == 0) ? 70 : 185;
+          sharpBytes[i] = v;
+          sharpBytes[i + 1] = v;
+          sharpBytes[i + 2] = v;
+        }
+      }
+      final flatBytes = Uint8List(w * h * 3)..fillRange(0, w * h * 3, 252);
+
+      final sharp = computeBirdCropQualityScore(
+        RgbBuffer(bytes: sharpBytes, width: w, height: h),
+        top: 0.2,
+        left: 0.2,
+        bottom: 0.8,
+        right: 0.8,
+      );
+      final flat = computeBirdCropQualityScore(
+        RgbBuffer(bytes: flatBytes, width: w, height: h),
+        top: 0.2,
+        left: 0.2,
+        bottom: 0.8,
+        right: 0.8,
+      );
+
+      expect(sharp.sharpness, greaterThan(flat.sharpness));
+      expect(sharp.exposure, greaterThan(flat.exposure));
+      expect(sharp.overall, greaterThan(flat.overall));
+      expect(sharp.overall, inInclusiveRange(0.0, 100.0));
+    });
   });
 
   group('OseaImageEngine.topKSoftmax', () {

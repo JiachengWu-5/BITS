@@ -39,6 +39,7 @@ class DetectionList extends StatelessWidget {
     required this.detections,
     required this.isActive,
     this.onDetectionTap,
+    this.onPhotoTap,
     this.actionsBuilder,
     this.showTips = false,
     this.emptyIcon,
@@ -59,6 +60,9 @@ class DetectionList extends StatelessWidget {
 
   /// Called when a detection tile is tapped.
   final void Function(DetectionRecord detection)? onDetectionTap;
+
+  /// Called when the camera badge on a photo-bearing detection is tapped.
+  final void Function(DetectionRecord detection)? onPhotoTap;
 
   /// Whether the empty detection panel may show rotating Live-mode tips.
   final bool showTips;
@@ -190,6 +194,9 @@ class DetectionList extends StatelessWidget {
     final tile = DetectionTile(
       detection: det,
       onTap: onDetectionTap != null ? () => onDetectionTap!(det) : null,
+      onPhotoTap: onPhotoTap != null && det.hasPhoto
+          ? () => onPhotoTap!(det)
+          : null,
       actions: actions,
       showConfidence: isActivelyDetected,
       detectionCount: speciesDetectionCounts?[det.scientificName],
@@ -234,6 +241,7 @@ class DetectionTile extends ConsumerWidget {
     super.key,
     required this.detection,
     this.onTap,
+    this.onPhotoTap,
     this.actions,
     this.showConfidence = true,
     this.detectionCount,
@@ -242,6 +250,9 @@ class DetectionTile extends ConsumerWidget {
 
   final DetectionRecord detection;
   final VoidCallback? onTap;
+
+  /// Called when the camera badge on a photo-bearing detection is tapped.
+  final VoidCallback? onPhotoTap;
 
   /// Per-detection action contract. When provided, the tile renders an
   /// inline confirm icon (if [DetectionActions.onToggleConfirm] is set)
@@ -416,6 +427,24 @@ class DetectionTile extends ConsumerWidget {
                             ),
                           ],
                           const SizedBox(width: 6),
+                        ],
+                        if (detection.hasPhoto) ...[
+                          InkWell(
+                            onTap: onPhotoTap,
+                            borderRadius: BorderRadius.circular(10),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 2,
+                                vertical: 1,
+                              ),
+                              child: Icon(
+                                AppIcons.photoCamera,
+                                size: 14,
+                                color: theme.colorScheme.tertiary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
                         ],
                         if (showSciNames)
                           Expanded(

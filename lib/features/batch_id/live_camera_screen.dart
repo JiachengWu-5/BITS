@@ -13,7 +13,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../shared/utils/uuid.dart';
 import '../history/services/share_file_params.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
+import '../../shared/services/media_save_service.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
+import '../explore/widgets/species_info_overlay.dart';
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_record.dart';
@@ -171,15 +173,36 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   }
 
   Future<void> _startCamera() async {
-    final controller = CameraController(
-      _cameras[_cameraIndex],
+    // Prefer 1080p (veryHigh) so recorded videos match native camera sharpness;
+    // live frame preprocessing caps AI input to uprightMaxSide=960 to stay cool.
+    CameraController? initialized;
+    Object? lastError;
+    for (final preset in const [
+      ResolutionPreset.veryHigh,
+      ResolutionPreset.high,
       ResolutionPreset.medium,
-      // Recorded videos include sound; if the microphone permission is
-      // denied the plugin records video only.
-      enableAudio: true,
-      imageFormatGroup: ImageFormatGroup.yuv420,
-    );
-    await controller.initialize();
+    ]) {
+      final candidate = CameraController(
+        _cameras[_cameraIndex],
+        preset,
+        enableAudio: true,
+        imageFormatGroup: ImageFormatGroup.yuv420,
+      );
+      try {
+        await candidate.initialize();
+        initialized = candidate;
+        break;
+      } catch (e) {
+        lastError = e;
+        try {
+          await candidate.dispose();
+        } catch (_) {}
+      }
+    }
+    if (initialized == null) {
+      throw lastError ?? Exception('无法初始化摄像头');
+    }
+    final controller = initialized;
     await controller.startImageStream(_onFrame);
     await _loadZoomRange(controller);
     if (!mounted) {
@@ -348,20 +371,51 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     } finally {
       _recording = false;
       _recordStartedAt = null;
-      // Resume plain identification streaming.
-      try {
-        if (c.value.isInitialized && !c.value.isStreamingImages) {
-          await c.startImageStream(_onFrame);
+      if (wantLabeled) {
+        // Keep detection & preview paused until overlay burning finishes so
+        // the phone doesn't shoot/infer while transcoding the labeled video.
+        if (mounted) {
+          setState(() {
+            _labeling = true;
+            _labelProgress = 0;
+            _recordBusy = true;
+            _savedMessage = null;
+          });
         }
-      } catch (e) {
-        debugPrint('[LiveCamera] resume stream failed: $e');
+        try {
+          if (c.value.isInitialized) await c.pausePreview();
+        } catch (_) {}
+      } else {
+        try {
+          if (c.value.isInitialized && !c.value.isStreamingImages) {
+            await c.startImageStream(_onFrame);
+          }
+        } catch (e) {
+          debugPrint('[LiveCamera] resume stream failed: $e');
+        }
+        _recordBusy = false;
+        if (mounted) setState(() {});
       }
-      _recordBusy = false;
-      if (mounted) setState(() {});
     }
     final dest = rawDest;
     final name = rawName;
-    if (dest == null || name == null) return;
+    if (dest == null || name == null) {
+      if (wantLabeled) {
+        try {
+          if (c.value.isInitialized) await c.resumePreview();
+          if (c.value.isInitialized && !c.value.isStreamingImages) {
+            await c.startImageStream(_onFrame);
+          }
+        } catch (_) {}
+        if (mounted) {
+          setState(() {
+            _labeling = false;
+            _recordBusy = false;
+          });
+        }
+      }
+      return;
+    }
     if (!wantLabeled) {
       if (mounted && showResult) {
         setState(() =>
@@ -370,14 +424,6 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       return;
     }
     // Labeled choice: burn the logged overlays into the recording.
-    if (mounted) {
-      setState(() {
-        _labeling = true;
-        _labelProgress = 0;
-        _recordBusy = true;
-        _savedMessage = null;
-      });
-    }
     final labeledName = name.replaceFirst(RegExp(r'\.mp4$'), '_labeled.mp4');
     final labeledPath = '${File(dest).parent.path}/$labeledName';
     try {
@@ -395,7 +441,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       } catch (_) {}
       if (mounted && showResult) {
         setState(() => _savedMessage =
-            '录制已保存（带框和标签）：$labeledName\n可点右上角“录制的视频”查看或分享');
+            '录制已保存（带框和标签）：$labeledName\n可点右上角“录制的视频”查看、保存或分享');
       }
     } catch (e) {
       debugPrint('[LiveCamera] labeling failed: $e');
@@ -408,6 +454,16 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       }
     } finally {
       _overlayLog.clear();
+      try {
+        if (mounted && c.value.isInitialized) {
+          await c.resumePreview();
+          if (!c.value.isStreamingImages) {
+            await c.startImageStream(_onFrame);
+          }
+        }
+      } catch (e) {
+        debugPrint('[LiveCamera] resume after burn failed: $e');
+      }
       if (mounted) {
         setState(() {
           _labeling = false;
@@ -447,7 +503,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
                   const ListTile(
                     title: Text('录制的视频'),
                     subtitle:
-                        Text('保存在应用内部存储的 live_recordings 文件夹，点“分享”可存到相册或文件。'),
+                        Text('可点下载图标保存到手机相册/Movies/BITS，或点分享发送（.mp4 格式）。'),
                   ),
                   for (final f in files)
                     ListTile(
@@ -456,12 +512,39 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
                       subtitle: Text(
                           '${f.uri.pathSegments.last.endsWith('_labeled.mp4') ? '带框和标签' : '不带框'} · '
                           '${(f.lengthSync() / 1024 / 1024).toStringAsFixed(1)} MB'),
-                      trailing: IconButton(
-                        tooltip: '分享',
-                        icon: const Icon(Icons.share_outlined),
-                        onPressed: () => SharePlus.instance.share(
-                          shareParamsForFile(f.path),
-                        ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: '保存到本地',
+                            icon: const Icon(Icons.download_outlined),
+                            onPressed: () async {
+                              try {
+                                final saved = await MediaSaveService.saveFile(
+                                  f.path,
+                                  mimeType: 'video/mp4',
+                                  subfolder: 'BITS',
+                                );
+                                if (!context.mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('已保存到 $saved')),
+                                );
+                              } catch (e) {
+                                if (!context.mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('保存失败：$e')),
+                                );
+                              }
+                            },
+                          ),
+                          IconButton(
+                            tooltip: '分享',
+                            icon: const Icon(Icons.share_outlined),
+                            onPressed: () => SharePlus.instance.share(
+                              shareParamsForFile(f.path),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                 ],
@@ -515,7 +598,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   }
 
   void _onFrame(CameraImage frame) {
-    if (_busy || _paused || _saving) return;
+    if (_busy || _paused || _saving || _labeling) return;
     final now = DateTime.now();
     if (now.difference(_lastStart) < _currentMinInterval) return;
     _busy = true;
@@ -527,12 +610,13 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     final sw = Stopwatch()..start();
     try {
       final rotation = _cameras[_cameraIndex].sensorOrientation;
-      // Single-pass YUV -> upright RGB + detector downscale + luma motion grid
-      // on a persistent background worker isolate.
+      // Single-pass YUV -> upright RGB (capped at 960px for fast AI even when
+      // video records at 1080p) + detector downscale + luma motion grid.
       final pre = await _preprocessor.process(
         frame,
         rotation: rotation,
         detMaxSide: _liveDetectorMaxSide,
+        uprightMaxSide: 960,
       );
       if (pre == null || !mounted) return;
 
@@ -830,8 +914,21 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         title: Text('实时取景 · ' + _regionLabel),
         actions: [
           IconButton(
+            tooltip: '保存到批量记录',
+            onPressed: (_saving || _recording || _recordBusy || _labeling)
+                ? null
+                : _saveSighting,
+            icon: _saving
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.save_alt),
+          ),
+          IconButton(
             tooltip: '录制的视频',
-            onPressed: _recording ? null : _showRecordings,
+            onPressed: _recording || _labeling ? null : _showRecordings,
             icon: const Icon(Icons.video_library_outlined),
           ),
           const DetectionLabelStyleToggleButton(onDark: true),
@@ -915,19 +1012,33 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
           left: 12,
           right: 12,
           top: 12,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: Colors.black54,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              '$summary\n'
-              '本帧 ${_lastMs.toStringAsFixed(0)} ms · 平均 ${_avgMs.toStringAsFixed(0)} ms'
-              ' · 约 ${fps.toStringAsFixed(1)} 帧/秒\n'
-              '检测阶段：${_stageLabel(_lastStage)} · 框 $_lastBoxes'
-              '${_analyzedSize == null ? '' : ' · ${_analyzedSize!.width.toInt()}×${_analyzedSize!.height.toInt()}'}',
-              style: const TextStyle(color: Colors.white),
+          child: GestureDetector(
+            onTap: _detections.isEmpty || _detections.first.bestHit == null
+                ? null
+                : () {
+                    final hit = _detections.first.bestHit!;
+                    SpeciesInfoOverlay.show(
+                      context,
+                      ref,
+                      scientificName: hit.scientificName,
+                      commonName: hit.displayName,
+                    );
+                  },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                '$summary\n'
+                '本帧 ${_lastMs.toStringAsFixed(0)} ms · 平均 ${_avgMs.toStringAsFixed(0)} ms'
+                ' · 约 ${fps.toStringAsFixed(1)} 帧/秒\n'
+                '检测阶段：${_stageLabel(_lastStage)} · 框 $_lastBoxes'
+                '${_analyzedSize == null ? '' : ' · ${_analyzedSize!.width.toInt()}×${_analyzedSize!.height.toInt()}'}'
+                '${_detections.isEmpty ? '' : '\n点击查看图鉴详情'}',
+                style: const TextStyle(color: Colors.white),
+              ),
             ),
           ),
         ),
@@ -993,47 +1104,8 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
               ),
             ),
           ),
-        // Save to batch records (disabled while saving or recording).
-        // Compact, to the right of the record button and vertically centred
-        // on it (record button: bottom 20, height 76).
-        Positioned(
-          right: 8,
-          bottom: 20,
-          height: 76,
-          child: Center(
-            child: Theme(
-              data: Theme.of(context).copyWith(
-                floatingActionButtonTheme: Theme.of(context)
-                    .floatingActionButtonTheme
-                    .copyWith(
-                      extendedSizeConstraints:
-                          const BoxConstraints.tightFor(height: 40),
-                    ),
-              ),
-              child: FloatingActionButton.extended(
-                heroTag: 'live_save_to_batch',
-                onPressed: (_saving || _recording || _recordBusy)
-                    ? null
-                    : _saveSighting,
-                extendedPadding: const EdgeInsetsDirectional.only(
-                    start: 8, end: 10),
-                extendedIconLabelSpacing: 4,
-                icon: _saving
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.save_alt, size: 16),
-                // Text style merges with the button's default, so the
-                // theme font (and CJK fallback) is kept.
-                label: const Text('保存到批量记录',
-                    style: TextStyle(fontSize: 12)),
-              ),
-            ),
-          ),
-        ),
         // Record / stop button, bottom centre like the phone camera.
+        // ("保存到批量记录" was moved to the top-right AppBar so it never covers the preview.)
         Positioned(
           left: 0,
           right: 0,

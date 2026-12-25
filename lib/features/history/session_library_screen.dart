@@ -915,6 +915,7 @@ class _SessionLibraryScreenState extends ConsumerState<SessionLibraryScreen> {
     final exportFormats = config.formats;
     final includeAudio = config.includeAudio;
     final shareAudioAsWav = config.shareAudioAsWav;
+    final shareAudioAsMp3 = config.shareAudioAsMp3;
     final includeHtmlReport = config.includeHtmlReport;
     final includeAppMetadata = config.includeAppMetadata;
     final taxonomy = ref.read(taxonomyServiceProvider).value;
@@ -931,6 +932,7 @@ class _SessionLibraryScreenState extends ConsumerState<SessionLibraryScreen> {
       formats: exportFormats,
       includeAudio: includeAudio,
       shareAudioAsWav: shareAudioAsWav,
+      shareAudioAsMp3: shareAudioAsMp3,
       taxonomy: taxonomy,
       speciesLocale: speciesLocale,
       metadata: metadata,
@@ -1041,6 +1043,7 @@ class _SessionLibraryScreenState extends ConsumerState<SessionLibraryScreen> {
       final exportFormats = config.formats;
       final includeAudio = config.includeAudio;
       final shareAudioAsWav = config.shareAudioAsWav;
+      final shareAudioAsMp3 = config.shareAudioAsMp3;
       final includeHtmlReport = config.includeHtmlReport;
       final includeAppMetadata = config.includeAppMetadata;
       final taxonomy = ref.read(taxonomyServiceProvider).value;
@@ -1053,6 +1056,7 @@ class _SessionLibraryScreenState extends ConsumerState<SessionLibraryScreen> {
         formats: exportFormats,
         includeAudio: includeAudio,
         shareAudioAsWav: shareAudioAsWav,
+        shareAudioAsMp3: shareAudioAsMp3,
         taxonomy: taxonomy,
         speciesLocale: speciesLocale,
         metadataProvider: (session) => buildSessionExportMetadata(

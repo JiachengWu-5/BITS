@@ -125,7 +125,7 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
         val outH = (if (swap) srcW else srcH) and 1.inv()
         val durationUs = if (inFormat.containsKey(MediaFormat.KEY_DURATION)) inFormat.getLong(MediaFormat.KEY_DURATION) else 0L
         val fps = if (inFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) try { inFormat.getInteger(MediaFormat.KEY_FRAME_RATE) } catch (_: Throwable) { 30 } else 30
-        val bitrate = max(2_000_000, (outW.toLong() * outH.toLong() * fps * 0.15).toInt())
+        val bitrate = max(6_000_000, (outW.toLong() * outH.toLong() * fps * 0.25).toInt()).coerceAtMost(18_000_000)
 
         val tmpVideo = File(output + ".video.tmp")
         var decoder: MediaCodec? = null

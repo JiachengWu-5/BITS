@@ -998,6 +998,43 @@ class LiveController {
       ..addAll(records.reversed.take(_maxInMemoryDetections));
   }
 
+  /// Append a manual or in-session photo detection to the active Live or
+  /// Point Count session without interrupting audio capture or inference.
+  ///
+  /// Returns the newly-inserted record, or `null` if no session is active.
+  DetectionRecord? addManualDetection({
+    required String scientificName,
+    required String commonName,
+    DetectionEvidence? evidence,
+    bool userSpecified = false,
+    double confidence = 1.0,
+    String? photoPath,
+  }) {
+    final session = _session;
+    if (session == null) return null;
+    final record = DetectionRecord(
+      scientificName: scientificName,
+      commonName: commonName,
+      confidence: confidence.clamp(0.0, 1.0).toDouble(),
+      timestamp: DateTime.now(),
+      source: userSpecified
+          ? DetectionSource.userSpecified
+          : DetectionSource.manual,
+      evidence: evidence,
+      photoPath: photoPath,
+      latitude: session.latitude,
+      longitude: session.longitude,
+      altitude: session.altitude,
+      altitudeAccuracy: session.altitudeAccuracy,
+      altitudeReference: session.altitudeReference,
+      locationFixTime: session.locationFixTime,
+    );
+    session.addDetection(record);
+    _syncSessionDetections();
+    _notifyListeners();
+    return record;
+  }
+
   /// Clear the session state to prepare for a fresh run.
   void clearSessionState() {
     _sessionGeneration++;

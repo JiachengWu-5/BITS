@@ -28,6 +28,7 @@ import 'package:latlong2/latlong.dart';
 import '../../core/constants/app_constants.dart';
 import '../../shared/providers/app_providers.dart';
 import '../../shared/providers/settings_providers.dart';
+import '../../shared/widgets/map_source_picker.dart';
 import '../../shared/widgets/open_street_map_tile_layer.dart';
 
 /// Map screen showing the recording location with a pin marker.
@@ -51,7 +52,15 @@ class SessionMapScreen extends ConsumerStatefulWidget {
 }
 
 class _SessionMapScreenState extends ConsumerState<SessionMapScreen> {
+  final MapController _mapController = MapController();
+  bool _mapReady = false;
   bool? _hasConsent;
+
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -95,12 +104,30 @@ class _SessionMapScreenState extends ConsumerState<SessionMapScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final l10n = AppLocalizations.of(context)!;
+    final mapSource = ref.watch(mapTileSourceProvider);
     final center = LatLng(widget.latitude, widget.longitude);
+
+    ref.listen<MapTileSource>(mapTileSourceProvider, (prev, next) {
+      if (prev == null || prev.usesGcj02 == next.usesGcj02 || !_mapReady) {
+        return;
+      }
+      final remapped = remapPointBetweenSources(
+        _mapController.camera.center,
+        prev,
+        next,
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _mapReady) {
+          _mapController.move(remapped, _mapController.camera.zoom);
+        }
+      });
+    });
 
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.locationName ?? l10n.recordingLocation),
         actions: [
+          const MapSourcePickerButton(),
           if (Platform.isIOS)
             IconButton(
               icon: const Icon(AppIcons.openInNew),
@@ -113,24 +140,27 @@ class _SessionMapScreenState extends ConsumerState<SessionMapScreen> {
         ],
       ),
       body: _hasConsent == true
-          ? _buildMap(center, theme)
+          ? _buildMap(center, theme, mapSource)
           : _buildConsentPlaceholder(center, theme),
     );
   }
 
-  Widget _buildMap(LatLng center, ThemeData theme) {
+  Widget _buildMap(LatLng center, ThemeData theme, MapTileSource mapSource) {
+    final displayCenter = mapDisplayPoint(center, mapSource);
     return FlutterMap(
+      mapController: _mapController,
       options: MapOptions(
-        initialCenter: center,
+        initialCenter: displayCenter,
         initialZoom: 13,
         minZoom: kOsmMinZoom,
+        onMapReady: () => _mapReady = true,
       ),
       children: [
-        buildOpenStreetMapTileLayer(),
+        ...buildMapTileLayers(mapSource),
         MarkerLayer(
           markers: [
             Marker(
-              point: center,
+              point: displayCenter,
               width: 40,
               height: 40,
               child: Icon(
@@ -142,10 +172,7 @@ class _SessionMapScreenState extends ConsumerState<SessionMapScreen> {
           ],
         ),
         RichAttributionWidget(
-          attributions: [
-            TextSourceAttribution('OpenStreetMap (ODbL)', onTap: () {}),
-            TextSourceAttribution('OpenStreetMap contributors', onTap: () {}),
-          ],
+          attributions: buildMapSourceAttributions(mapSource),
         ),
       ],
     );

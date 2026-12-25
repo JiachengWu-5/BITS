@@ -48,6 +48,7 @@ import '../../live/live_session.dart';
 import '../../recording/audio_decoder.dart';
 import '../../recording/flac_encoder.dart';
 import '../../recording/native_audio_decoder.dart';
+import '../../recording/native_mp3_encoder.dart';
 import '../../recording/wav_writer.dart';
 import '../export_metadata_helper.dart';
 import '../session_export.dart';
@@ -82,6 +83,7 @@ Future<ShareResult> shareDetection(
   Set<String> formats = const {},
   bool includeAudio = true,
   bool shareAudioAsWav = false,
+  bool shareAudioAsMp3 = false,
   bool includeHtmlReport = false,
   bool includeAppMetadata = false,
   TaxonomyService? taxonomy,
@@ -136,10 +138,14 @@ Future<ShareResult> shareDetection(
       formats.isNotEmpty || includeHtmlReport || includeAppMetadata;
 
   // Preserve the audio-only setting: with every companion disabled, hand
-  // the clip itself to the platform instead of wrapping it in a ZIP.
+  // the clip itself (optionally converted to MP3) to the platform instead of
+  // wrapping it in a ZIP.
   if (audioFile != null && !hasCompanion) {
+    final finalFile = shareAudioAsMp3
+        ? await _maybeConvertAudioFileToMp3(audioFile)
+        : audioFile;
     return SharePlus.instance.share(
-      _shareParamsForAudioFile(audioFile, sharePositionOrigin),
+      _shareParamsForAudioFile(finalFile, sharePositionOrigin),
     );
   }
 
@@ -160,6 +166,7 @@ Future<ShareResult> shareDetection(
         formats: formats,
         includeAudio: includeAudio,
         shareAudioAsWav: shareAudioAsWav,
+        shareAudioAsMp3: shareAudioAsMp3,
         includeHtmlReport: includeHtmlReport,
         includeAppMetadata: includeAppMetadata,
       ),
@@ -169,6 +176,7 @@ Future<ShareResult> shareDetection(
       formats: formats,
       includeAudio: includeAudio,
       shareAudioAsWav: shareAudioAsWav,
+      shareAudioAsMp3: shareAudioAsMp3,
       taxonomy: taxonomy,
       speciesLocale: speciesLocale,
       metadata: metadata,
@@ -287,6 +295,50 @@ DetectionRecord _copyDetection(
 
 ShareParams _shareParamsForAudioFile(File file, Rect? sharePositionOrigin) =>
     shareParamsForFile(file.path, sharePositionOrigin: sharePositionOrigin);
+
+/// Converts a WAV/FLAC/compressed clip to `.mp3` via [NativeMp3Encoder],
+/// falling back cleanly to the original [source] file if conversion fails.
+Future<File> _maybeConvertAudioFileToMp3(File source) async {
+  final ext = p.extension(source.path).toLowerCase();
+  if (ext == '.mp3') return source;
+  final mp3Path = p.setExtension(source.path, '.mp3');
+  String wavPath = source.path;
+  File? tmpWav;
+  try {
+    if (ext != '.wav') {
+      final decoded = await AudioDecoder.canDecodeDart(source.path)
+          ? await AudioDecoder.decodeFile(source.path)
+          : await NativeAudioDecoder.decodeRange(
+              source.path,
+              startSample: 0,
+              count: 32000 * 600,
+            );
+      if (decoded.totalSamples == 0) return source;
+      tmpWav = File('${source.path}.tmp_mp3_src.wav');
+      await WavWriter.writePcm16File(
+        filePath: tmpWav.path,
+        samples: decoded.samples,
+        sampleRate: decoded.sampleRate,
+      );
+      wavPath = tmpWav.path;
+    }
+    final ok = await NativeMp3Encoder.encodeWavToMp3(
+      wavPath: wavPath,
+      mp3Path: mp3Path,
+    );
+    if (ok) return File(mp3Path);
+    return source;
+  } catch (e) {
+    debugPrint('[shareDetection] MP3 conversion failed, falling back: $e');
+    return source;
+  } finally {
+    if (tmpWav != null) {
+      try {
+        if (await tmpWav.exists()) await tmpWav.delete();
+      } catch (_) {}
+    }
+  }
+}
 
 /// Copies [clip] into the temp dir under the export-style filename so the
 /// share sheet exposes a friendly name. Reuses an existing staged file when

@@ -35,6 +35,7 @@ abstract final class AppIcons {
   static const IconData brokenImage = Symbols.broken_image;
   static const IconData calendarToday = Symbols.calendar_today;
   static const IconData calendarTodayRounded = Symbols.calendar_today_rounded;
+  static const IconData cameraSwitch = Symbols.cameraswitch;
   static const IconData campaign = Symbols.campaign;
   static const IconData category = Symbols.category;
   static const IconData check = Symbols.check;
@@ -61,6 +62,7 @@ abstract final class AppIcons {
   static const IconData deleteSweep = Symbols.delete_sweep;
   static const IconData directionsWalkRounded = Symbols.directions_walk_rounded;
   static const IconData detections = Symbols.list_alt_rounded;
+  static const IconData download = Symbols.download;
   static const IconData downloadForOffline = Symbols.download_for_offline;
   static const IconData edit = Symbols.edit;
   static const IconData editLocationAlt = Symbols.edit_location_alt;
@@ -76,6 +78,9 @@ abstract final class AppIcons {
   static const IconData filterList = Symbols.filter_list;
   static const IconData flagFilled = Icons.flag;
   static const IconData flagRounded = Symbols.flag_rounded;
+  static const IconData flashAuto = Symbols.flash_auto;
+  static const IconData flashOff = Symbols.flash_off;
+  static const IconData flashOn = Symbols.flash_on;
   static const IconData foggy = Symbols.foggy;
   static const IconData formatListNumberedRounded =
       Symbols.format_list_numbered_rounded;
@@ -93,6 +98,7 @@ abstract final class AppIcons {
   static const IconData imageNotSupported = Symbols.image_not_supported;
   static const IconData infoOutline = Symbols.info;
   static const IconData landscapeRounded = Symbols.landscape_rounded;
+  static const IconData layers = Symbols.layers;
   static const IconData libraryBooks = Symbols.library_books;
   static const IconData libraryMusic = Symbols.library_music;
   static const IconData lightbulbOutline = Symbols.lightbulb;
@@ -136,6 +142,7 @@ abstract final class AppIcons {
   static const IconData personPinCircleRounded =
       Symbols.person_pin_circle_rounded;
   static const IconData personRounded = Symbols.person_rounded;
+  static const IconData photoCamera = Symbols.photo_camera;
   static const IconData playArrow = Symbols.play_arrow;
   static const IconData playArrowRounded = Symbols.play_arrow_rounded;
   static const IconData playCircleOutline = Symbols.play_circle;

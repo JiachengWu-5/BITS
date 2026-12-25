@@ -175,7 +175,10 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
         widget.highlightedDetection != oldWidget.highlightedDetection) {
       final d = widget.highlightedDetection!;
       if (d.latitude != null && d.longitude != null) {
-        final target = LatLng(d.latitude!, d.longitude!);
+        final target = mapDisplayPoint(
+          LatLng(d.latitude!, d.longitude!),
+          ref.read(mapTileSourceProvider),
+        );
         _afterFrame(() => _moveToHighlight(target));
       }
       return;
@@ -188,11 +191,12 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
         widget.gpsTrack.isNotEmpty) {
       _lastTrackLength = widget.gpsTrack.length;
       final last = widget.gpsTrack.last;
+      final target = mapDisplayPoint(
+        LatLng(last.latitude, last.longitude),
+        ref.read(mapTileSourceProvider),
+      );
       _afterFrame(() {
-        _mapController.move(
-          LatLng(last.latitude, last.longitude),
-          _mapController.camera.zoom,
-        );
+        _mapController.move(target, _mapController.camera.zoom);
       });
     }
   }
@@ -263,12 +267,17 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
   }
 
   /// Compute bounds that contain all track points and detection locations.
-  LatLngBounds? _allPointsBounds() {
+  LatLngBounds? _allPointsBounds(MapTileSource mapSource) {
     final points = <LatLng>[
-      ...widget.gpsTrack.map((p) => LatLng(p.latitude, p.longitude)),
+      ...widget.gpsTrack.map(
+        (p) => mapDisplayPoint(LatLng(p.latitude, p.longitude), mapSource),
+      ),
       ...widget.detections
           .where((d) => d.latitude != null && d.longitude != null)
-          .map((d) => LatLng(d.latitude!, d.longitude!)),
+          .map(
+            (d) =>
+                mapDisplayPoint(LatLng(d.latitude!, d.longitude!), mapSource),
+          ),
     ];
     if (points.length < 2) return null;
     var minLat = points.first.latitude;
@@ -298,10 +307,27 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
     final l10n = AppLocalizations.of(context)!;
     final taxonomy = ref.watch(taxonomyServiceProvider).value;
     final speciesLocale = ref.watch(effectiveSpeciesLocaleProvider);
+    final mapSource = ref.watch(mapTileSourceProvider);
 
-    // Build polyline from GPS track.
+    ref.listen<MapTileSource>(mapTileSourceProvider, (prev, next) {
+      if (prev == null || prev.usesGcj02 == next.usesGcj02 || !_mapReady) {
+        return;
+      }
+      final remapped = remapPointBetweenSources(
+        _mapController.camera.center,
+        prev,
+        next,
+      );
+      _afterFrame(() {
+        _mapController.move(remapped, _mapController.camera.zoom);
+      });
+    });
+
+    // Build polyline from GPS track (converted to display CRS only).
     final trackPoints = widget.gpsTrack
-        .map((p) => LatLng(p.latitude, p.longitude))
+        .map(
+          (p) => mapDisplayPoint(LatLng(p.latitude, p.longitude), mapSource),
+        )
         .toList();
 
     // Build detection markers with species icons.
@@ -337,11 +363,12 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
         detectionsByLocation[key] = det;
         continue;
       }
-      final existingHasAudio = _hasPlayableClip(existing);
-      final candidateHasAudio = _hasPlayableClip(det);
-      if (candidateHasAudio && !existingHasAudio) {
+      final existingHasMedia =
+          _hasPlayableClip(existing) || _hasPhoto(existing);
+      final candidateHasMedia = _hasPlayableClip(det) || _hasPhoto(det);
+      if (candidateHasMedia && !existingHasMedia) {
         detectionsByLocation[key] = det;
-      } else if (candidateHasAudio == existingHasAudio &&
+      } else if (candidateHasMedia == existingHasMedia &&
           det.confidence > existing.confidence) {
         detectionsByLocation[key] = det;
       }
@@ -363,9 +390,9 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
             b.scientificName == widget.highlightedDetection!.scientificName &&
             b.timestamp == widget.highlightedDetection!.timestamp;
         if (aHighlight != bHighlight) return aHighlight ? 1 : -1;
-        final aAudio = _hasPlayableClip(a);
-        final bAudio = _hasPlayableClip(b);
-        if (aAudio != bAudio) return aAudio ? 1 : -1;
+        final aMedia = _hasPlayableClip(a) || _hasPhoto(a);
+        final bMedia = _hasPlayableClip(b) || _hasPhoto(b);
+        if (aMedia != bMedia) return aMedia ? 1 : -1;
         return a.confidence.compareTo(b.confidence);
       });
 
@@ -375,6 +402,7 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
           det.scientificName == widget.highlightedDetection!.scientificName &&
           det.timestamp == widget.highlightedDetection!.timestamp;
       final hasAudio = _hasPlayableClip(det);
+      final hasPhoto = _hasPhoto(det);
       final displayName =
           taxonomy
               ?.lookup(det.scientificName)
@@ -382,7 +410,10 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
           det.commonName;
       speciesMarkers.add(
         Marker(
-          point: LatLng(det.latitude!, det.longitude!),
+          point: mapDisplayPoint(
+            LatLng(det.latitude!, det.longitude!),
+            mapSource,
+          ),
           // Uniform bounding box so audio and silent markers visually match —
           // the corner play badge needs a few extra pixels of padding either
           // way. Slightly larger than the pre-#33 sizes so silhouettes stay
@@ -412,6 +443,7 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
                 confidence: det.confidence,
                 isHighlighted: isHighlighted,
                 hasAudio: hasAudio,
+                hasPhoto: hasPhoto,
                 useDot: useDot,
                 isConfirmed: det.isConfirmed,
               ),
@@ -471,7 +503,9 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
     if (!widget.fitAllPoints) {
       final LatLng? currentPosition = trackPoints.isNotEmpty
           ? trackPoints.last
-          : widget.initialCenter;
+          : (widget.initialCenter != null
+                ? mapDisplayPoint(widget.initialCenter!, mapSource)
+                : null);
       if (currentPosition != null) {
         auxMarkers.add(
           Marker(
@@ -500,13 +534,15 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
       // Will be adjusted via fitBounds after first frame.
       center = trackPoints.isNotEmpty
           ? trackPoints.first
-          : const LatLng(52.52, 13.405);
+          : mapDisplayPoint(const LatLng(52.52, 13.405), mapSource);
       zoom = 14;
     } else if (trackPoints.isNotEmpty) {
       center = trackPoints.last;
       zoom = 18;
     } else {
-      center = widget.initialCenter ?? const LatLng(52.52, 13.405);
+      center = widget.initialCenter != null
+          ? mapDisplayPoint(widget.initialCenter!, mapSource)
+          : mapDisplayPoint(const LatLng(52.52, 13.405), mapSource);
       zoom = widget.initialCenter != null ? 18 : 10;
     }
 
@@ -542,9 +578,12 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) {
                 _mapController.move(
-                  LatLng(
-                    initialHighlight.latitude!,
-                    initialHighlight.longitude!,
+                  mapDisplayPoint(
+                    LatLng(
+                      initialHighlight.latitude!,
+                      initialHighlight.longitude!,
+                    ),
+                    ref.read(mapTileSourceProvider),
                   ),
                   18,
                 );
@@ -558,14 +597,24 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
               if (mounted) _fitBoundsIfNeeded();
             });
           }
-          // Report initial bounds.
+          // Report initial bounds (in WGS-84).
           if (widget.onCameraMove != null) {
-            widget.onCameraMove!(_mapController.camera.visibleBounds);
+            widget.onCameraMove!(
+              mapWgsBounds(
+                _mapController.camera.visibleBounds,
+                ref.read(mapTileSourceProvider),
+              ),
+            );
           }
         },
         onPositionChanged: (pos, hasGesture) {
           if (widget.onCameraMove != null) {
-            widget.onCameraMove!(_mapController.camera.visibleBounds);
+            widget.onCameraMove!(
+              mapWgsBounds(
+                _mapController.camera.visibleBounds,
+                ref.read(mapTileSourceProvider),
+              ),
+            );
           }
           // Only rebuild when crossing the silhouette/dot threshold —
           // every camera tick would otherwise thrash the marker tree.
@@ -580,9 +629,10 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
         },
       ),
       children: [
-        (widget.tileLayerBuilder ?? (_) => buildOpenStreetMapTileLayer())(
-          context,
-        ),
+        if (widget.tileLayerBuilder != null)
+          widget.tileLayerBuilder!(context)
+        else
+          ...buildMapTileLayers(mapSource),
         if (trackPoints.length >= 2)
           PolylineLayer(
             polylines: [
@@ -620,17 +670,14 @@ class _SurveyMapWidgetState extends ConsumerState<SurveyMapWidget> {
         // cluster layer so they're never folded into a count bubble.
         MarkerLayer(markers: auxMarkers),
         RichAttributionWidget(
-          attributions: [
-            TextSourceAttribution('OpenStreetMap (ODbL)', onTap: () {}),
-            TextSourceAttribution('OpenStreetMap contributors', onTap: () {}),
-          ],
+          attributions: buildMapSourceAttributions(mapSource),
         ),
       ],
     );
   }
 
   void _fitBoundsIfNeeded() {
-    final bounds = _allPointsBounds();
+    final bounds = _allPointsBounds(ref.read(mapTileSourceProvider));
     if (bounds == null) return;
     _initialFitDone = true;
     _mapController.fitCamera(
@@ -711,6 +758,12 @@ bool _hasPlayableClip(DetectionRecord det) {
   return File(path).existsSync();
 }
 
+bool _hasPhoto(DetectionRecord det) {
+  final path = det.photoPath;
+  if (path == null || path.isEmpty) return false;
+  return File(path).existsSync();
+}
+
 class SurveyMapMarkerSemantics extends StatelessWidget {
   const SurveyMapMarkerSemantics({
     super.key,
@@ -776,6 +829,7 @@ class _SpeciesMarker extends ConsumerWidget {
     required this.confidence,
     this.isHighlighted = false,
     this.hasAudio = false,
+    this.hasPhoto = false,
     this.useDot = false,
     this.isConfirmed = false,
   });
@@ -784,6 +838,7 @@ class _SpeciesMarker extends ConsumerWidget {
   final double confidence;
   final bool isHighlighted;
   final bool hasAudio;
+  final bool hasPhoto;
 
   /// When true, overlay a small green checkmark badge on the marker so
   /// reviewer-confirmed detections stand out at a glance on the survey
@@ -808,7 +863,8 @@ class _SpeciesMarker extends ConsumerWidget {
     final theme = Theme.of(context);
     final scoreColors = ScoreColors.of(context);
     final confidenceColor = scoreColors.forScore(confidence);
-    final borderColor = hasAudio ? confidenceColor : theme.colorScheme.outline;
+    final hasMedia = hasAudio || hasPhoto;
+    final borderColor = hasMedia ? confidenceColor : theme.colorScheme.outline;
     final bucket = ScoreColors.bucketIndexForScore(confidence);
     // 0 → 1.5, 1 → 2.0, 2 → 2.5, 3 → 3.0, 4 → 3.5
     final scoreBorderWidth = 1.5 + bucket * 0.5;
@@ -821,7 +877,7 @@ class _SpeciesMarker extends ConsumerWidget {
     // eliminate.
     if (useDot && !isHighlighted) {
       final dotSize = 10.0 + bucket * 2.0;
-      final fill = hasAudio ? confidenceColor : theme.colorScheme.outline;
+      final fill = hasMedia ? confidenceColor : theme.colorScheme.outline;
       return Center(
         child: Container(
           width: dotSize,
@@ -831,7 +887,7 @@ class _SpeciesMarker extends ConsumerWidget {
             shape: BoxShape.circle,
             border: Border.all(
               color: theme.colorScheme.surface,
-              width: hasAudio ? scoreBorderWidth : 1.5,
+              width: hasMedia ? scoreBorderWidth : 1.5,
             ),
             boxShadow: [
               BoxShadow(
@@ -852,8 +908,8 @@ class _SpeciesMarker extends ConsumerWidget {
     // Ranking still comes through via desaturation, opacity, and the
     // neutral border — not size.
     final size = isHighlighted
-        ? (hasAudio ? 48.0 : 44.0)
-        : (hasAudio ? 36.0 : 32.0);
+        ? (hasMedia ? 48.0 : 44.0)
+        : (hasMedia ? 36.0 : 32.0);
 
     final taxonomyAsync = ref.watch(taxonomyServiceProvider);
     final path =
@@ -861,11 +917,9 @@ class _SpeciesMarker extends ConsumerWidget {
         'assets/images/dummy_species.png';
 
     // Silent markers are desaturated to grayscale so the user can tell at
-    // a glance which detections have audio without having to spot the
-    // small corner play badge. The confidence-colored border is preserved
-    // (silent markers use a neutral grey there too) but the photo itself
-    // reads as monochrome until a clip is attached.
-    final ColorFilter? silentFilter = hasAudio
+    // a glance which detections have audio/photo without having to spot the
+    // small corner badge.
+    final ColorFilter? silentFilter = hasMedia
         ? null
         : const ColorFilter.matrix(<double>[
             0.2126,
@@ -913,7 +967,7 @@ class _SpeciesMarker extends ConsumerWidget {
         shape: BoxShape.circle,
         border: Border.all(
           color: isHighlighted ? theme.colorScheme.primary : borderColor,
-          width: isHighlighted ? 3 : (hasAudio ? scoreBorderWidth : 2),
+          width: isHighlighted ? 3 : (hasMedia ? scoreBorderWidth : 2),
         ),
         boxShadow: [
           BoxShadow(
@@ -928,10 +982,10 @@ class _SpeciesMarker extends ConsumerWidget {
       child: ClipOval(child: image),
     );
 
-    if (!hasAudio) {
-      // Fade silent markers so the audio/silent distinction never depends
+    if (!hasMedia) {
+      // Fade silent markers so the media/silent distinction never depends
       // on the species photo's natural hue \u2014 a desaturated photo of a
-      // grey-plumaged bird could otherwise be mistaken for an audio marker
+      // grey-plumaged bird could otherwise be mistaken for a media marker
       // whose colored border just happens to be subtle.
       return _withConfirmedBadge(
         context,
@@ -940,12 +994,15 @@ class _SpeciesMarker extends ConsumerWidget {
       );
     }
 
-    // Audio-bearing markers get a single affordance: a play badge anchored
-    // to the avatar's bottom-right. We deliberately don't draw an outer
-    // accent ring — that ring used to mask the confidence color encoded by
-    // the avatar's own border, defeating the CVD-safe ramp. The play badge
-    // alone is enough to signal "tap to hear this".
-    final badgeColor = Theme.of(context).colorScheme.primary;
+    // Audio-bearing markers get a play badge anchored to bottom-right;
+    // photo-only markers get a camera badge in the same slot.
+    final badgeColor = hasAudio
+        ? Theme.of(context).colorScheme.primary
+        : Theme.of(context).colorScheme.tertiary;
+    final badgeIconColor = hasAudio
+        ? theme.colorScheme.onPrimary
+        : theme.colorScheme.onTertiary;
+    final badgeIcon = hasAudio ? AppIcons.playArrowRounded : AppIcons.photoCamera;
     final badgeSize = (size * 0.55).clamp(14.0, 22.0);
     final badgeOffset = badgeSize * 0.25;
 
@@ -959,7 +1016,7 @@ class _SpeciesMarker extends ConsumerWidget {
           alignment: Alignment.center,
           children: [
             Center(child: avatar),
-            // Play badge anchored to the avatar's bottom-right.
+            // Media badge anchored to the avatar's bottom-right.
             Positioned(
               right: 0,
               bottom: 0,
@@ -982,9 +1039,9 @@ class _SpeciesMarker extends ConsumerWidget {
                   ],
                 ),
                 child: Icon(
-                  AppIcons.playArrowRounded,
-                  size: badgeSize * 0.85,
-                  color: theme.colorScheme.onPrimary,
+                  badgeIcon,
+                  size: hasAudio ? badgeSize * 0.85 : badgeSize * 0.62,
+                  color: badgeIconColor,
                 ),
               ),
             ),

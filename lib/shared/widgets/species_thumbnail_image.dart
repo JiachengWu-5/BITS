@@ -11,6 +11,7 @@ class SpeciesThumbnailImage extends ConsumerWidget {
   const SpeciesThumbnailImage({
     super.key,
     required this.assetImagePath,
+    this.networkFallbackUrl,
     this.fit = BoxFit.cover,
     this.width,
     this.height,
@@ -23,6 +24,9 @@ class SpeciesThumbnailImage extends ConsumerWidget {
   static const String dummyAsset = 'assets/images/dummy_species.png';
 
   final String? assetImagePath;
+  /// Optional remote thumbnail URL (from `taxonomy.csv`) used only when the
+  /// offline field guide is not installed and the bundled asset is absent.
+  final String? networkFallbackUrl;
   final BoxFit fit;
   final double? width;
   final double? height;
@@ -44,6 +48,23 @@ class SpeciesThumbnailImage extends ConsumerWidget {
     );
   }
 
+  Widget _buildMissingAssetFallback(BuildContext context) {
+    final url = networkFallbackUrl;
+    if (url != null && url.isNotEmpty) {
+      return Image.network(
+        url,
+        fit: fit,
+        width: width,
+        height: height,
+        cacheWidth: cacheWidth,
+        cacheHeight: cacheHeight,
+        filterQuality: filterQuality,
+        errorBuilder: (ctx, _, _) => _buildFallback(ctx),
+      );
+    }
+    return _buildFallback(context);
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Rebuild immediately when the field guide is downloaded or deleted.
@@ -61,7 +82,7 @@ class SpeciesThumbnailImage extends ConsumerWidget {
         cacheWidth: cacheWidth,
         cacheHeight: cacheHeight,
         filterQuality: filterQuality,
-        errorBuilder: (ctx, _, _) => _buildFallback(ctx),
+        errorBuilder: (ctx, _, _) => _buildMissingAssetFallback(ctx),
       );
     }
 
@@ -74,7 +95,7 @@ class SpeciesThumbnailImage extends ConsumerWidget {
       cacheWidth: cacheWidth,
       cacheHeight: cacheHeight,
       filterQuality: filterQuality,
-      errorBuilder: (ctx, _, _) => _buildFallback(ctx),
+      errorBuilder: (ctx, _, _) => _buildMissingAssetFallback(ctx),
     );
   }
 }

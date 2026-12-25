@@ -277,9 +277,14 @@ abstract final class PrefKeys {
   // installs; existing installs that previously consented to OSM tiles
   // get the first two flipped on by the migration in `main()`.
 
-  /// Allow fetching OSM map tiles from `tile.openstreetmap.org`. When
-  /// `false`, every map widget falls back to its consent-prompt UI.
+  /// Allow fetching map tiles. When `false`, every map widget falls back to
+  /// its consent-prompt UI.
   static const String privacyAllowMap = 'privacy_allow_map';
+
+  /// Selected map tile source id (`amap_road`, `amap_satellite`, `osm`,
+  /// `esri_satellite`). Defaults to `amap_road` for reliable access in
+  /// Mainland China; users can switch freely in Settings or on any map.
+  static const String mapTileSource = 'map_tile_source';
 
   /// Allow reverse-geocoding GPS fixes via Nominatim
   /// (`nominatim.openstreetmap.org`).

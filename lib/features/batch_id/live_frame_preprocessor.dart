@@ -19,6 +19,7 @@ class YuvFrameInput {
     required this.height,
     required this.rotation,
     required this.detMaxSide,
+    this.uprightMaxSide = 0,
     required this.planes,
     required this.bytesPerRow,
     required this.bytesPerPixel,
@@ -32,6 +33,10 @@ class YuvFrameInput {
 
   /// Target longest side for the detector frame (e.g. 320).
   final int detMaxSide;
+
+  /// Optional longest-side cap for the upright RGB frame (0 = keep full res).
+  /// Allows native 1080p video recording while keeping live AI fast and cool.
+  final int uprightMaxSide;
 
   /// Raw plane bytes (length 1: grayscale, 2: iOS NV12, 3: Android YUV420).
   final List<Uint8List> planes;
@@ -153,13 +158,23 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
     }
   }
 
-  final upright = RgbBuffer(bytes: uprightBytes, width: dstW, height: dstH);
-  final longest = math.max(dstW, dstH);
+  final uprightFull = RgbBuffer(bytes: uprightBytes, width: dstW, height: dstH);
+  final fullLongest = math.max(dstW, dstH);
+  final RgbBuffer upright;
+  if (input.uprightMaxSide > 0 && fullLongest > input.uprightMaxSide) {
+    final uScale = input.uprightMaxSide / fullLongest;
+    final uW = math.max(1, (dstW * uScale).round());
+    final uH = math.max(1, (dstH * uScale).round());
+    upright = resizeRgbBilinear(uprightFull, uW, uH);
+  } else {
+    upright = uprightFull;
+  }
+  final longest = math.max(upright.width, upright.height);
   final RgbBuffer det;
   if (input.detMaxSide > 0 && longest > input.detMaxSide) {
     final scale = input.detMaxSide / longest;
-    final detW = math.max(1, (dstW * scale).round());
-    final detH = math.max(1, (dstH * scale).round());
+    final detW = math.max(1, (upright.width * scale).round());
+    final detH = math.max(1, (upright.height * scale).round());
     det = resizeRgbBilinear(upright, detW, detH);
   } else {
     det = upright;
@@ -238,6 +253,7 @@ void _preprocessWorkerEntry(SendPort mainPort) {
         height: message['height'] as int,
         rotation: message['rotation'] as int,
         detMaxSide: message['detMaxSide'] as int,
+        uprightMaxSide: (message['uprightMaxSide'] as int?) ?? 0,
         planes: planes,
         bytesPerRow: (message['bytesPerRow'] as List<Object?>).cast<int>(),
         bytesPerPixel: (message['bytesPerPixel'] as List<Object?>).cast<int>(),
@@ -355,6 +371,7 @@ class LiveFramePreprocessor {
     CameraImage frame, {
     required int rotation,
     int detMaxSide = 320,
+    int uprightMaxSide = 960,
   }) async {
     if (_disposed || frame.planes.isEmpty) return null;
     await _ensureStarted();
@@ -377,6 +394,7 @@ class LiveFramePreprocessor {
       'height': frame.height,
       'rotation': rotation,
       'detMaxSide': detMaxSide,
+      'uprightMaxSide': uprightMaxSide,
       'planes': transferablePlanes,
       'bytesPerRow': rowStrides,
       'bytesPerPixel': pixelStrides,

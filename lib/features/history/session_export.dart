@@ -39,6 +39,7 @@ import '../../shared/services/taxonomy_service.dart';
 import '../live/live_session.dart';
 import '../recording/audio_decoder.dart';
 import '../recording/native_audio_decoder.dart';
+import '../recording/native_mp3_encoder.dart';
 import 'export_device_info.dart';
 import 'html_report.dart';
 import 'services/audio_share_extension.dart';
@@ -1006,6 +1007,7 @@ Future<String?> buildSessionExport(
   required Set<String> formats,
   required bool includeAudio,
   bool shareAudioAsWav = false,
+  bool shareAudioAsMp3 = false,
   TaxonomyService? taxonomy,
   String speciesLocale = 'en',
   int? clipContextSecondsOverride,
@@ -1278,12 +1280,26 @@ Future<String?> buildSessionExport(
 
   // Audio-only mode: the user unchecked every companion (no formats,
   // no HTML, no app metadata). For full-recording sessions we share the
-  // raw audio file (converted to WAV if requested), renamed to the
+  // raw audio file (converted to WAV or MP3 if requested), renamed to the
   // BirdNET_Live_… prefix so the receiving app shows a sensible filename.
   if (!mustZip && includeAudio && hasFullRecording && !hasCompanion) {
     // The trimmed file was written under the export filename already, in
     // the requested container — hand it straight to the share sheet.
-    if (trimmedRecording != null) return trimmedRecording.file.path;
+    if (trimmedRecording != null) {
+      if (shareAudioAsMp3) {
+        final mp3 = await _tryConvertToMp3(trimmedRecording.file.path);
+        if (mp3 != null) return mp3;
+      }
+      return trimmedRecording.file.path;
+    }
+
+    if (shareAudioAsMp3) {
+      final mp3 = await _tryConvertToMp3(
+        fullRecordingPath,
+        destPath: p.join(p.dirname(fullRecordingPath), '$prefix.mp3'),
+      );
+      if (mp3 != null) return mp3;
+    }
 
     if (shareAudioAsWav && fullRecordingSourceExt == '.flac') {
       // The slicer truncates a stale destination itself.
@@ -1710,11 +1726,53 @@ String _xmlEscape(String input) {
 /// metadata, etc.), collect all generated single files / zip bundles, and zip
 /// them up into a single file named:
 /// `BirdNET_Live_Bulk_Export_YYYY-MM-DD_HH-mm-ss.zip`
+Future<String?> _tryConvertToMp3(
+  String sourcePath, {
+  String? destPath,
+}) async {
+  final ext = p.extension(sourcePath).toLowerCase();
+  if (ext == '.mp3') return sourcePath;
+  final outPath = destPath ?? p.setExtension(sourcePath, '.mp3');
+  String wavPath = sourcePath;
+  File? tmpWav;
+  try {
+    if (ext != '.wav') {
+      if (ext == '.flac') {
+        final stagingDir = _exportTrimStagingDir();
+        await stagingDir.create(recursive: true);
+        final staged = await _writeFlacAsWav(
+          sourcePath,
+          p.join(stagingDir.path, '${p.basenameWithoutExtension(sourcePath)}_mp3src.wav'),
+        );
+        if (staged == null) return null;
+        wavPath = staged;
+        tmpWav = File(staged);
+      } else {
+        return null;
+      }
+    }
+    final ok = await NativeMp3Encoder.encodeWavToMp3(
+      wavPath: wavPath,
+      mp3Path: outPath,
+    );
+    return ok ? outPath : null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (tmpWav != null) {
+      try {
+        if (await tmpWav.exists()) await tmpWav.delete();
+      } catch (_) {}
+    }
+  }
+}
+
 Future<String?> buildMultiSessionExport(
   List<LiveSession> sessions, {
   required Set<String> formats,
   required bool includeAudio,
   bool shareAudioAsWav = false,
+  bool shareAudioAsMp3 = false,
   TaxonomyService? taxonomy,
   String speciesLocale = 'en',
   int? clipContextSecondsOverride,
@@ -1739,6 +1797,7 @@ Future<String?> buildMultiSessionExport(
       formats: formats,
       includeAudio: includeAudio,
       shareAudioAsWav: shareAudioAsWav,
+      shareAudioAsMp3: shareAudioAsMp3,
       taxonomy: taxonomy,
       speciesLocale: speciesLocale,
       clipContextSecondsOverride: clipContextSecondsOverride,

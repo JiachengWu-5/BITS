@@ -1,7 +1,7 @@
 // Batch identification records for multi-file photo/audio analysis.
 import 'dart:convert';
 
-enum BatchMediaKind { photo, audio }
+enum BatchMediaKind { photo, audio, video }
 
 class BatchSpeciesHit {
   const BatchSpeciesHit({
@@ -62,6 +62,10 @@ class BatchDetection {
     required this.detectorScore,
     required this.hits,
     this.rawHits = const [],
+    this.qualityScore,
+    this.sharpnessScore,
+    this.exposureScore,
+    this.framingScore,
   });
 
   final double left;
@@ -73,6 +77,12 @@ class BatchDetection {
 
   /// Unfiltered classifier top hits (before region filter).
   final List<BatchSpeciesHit> rawHits;
+
+  /// Optional crop quality metrics (`0..100`) for burst culling & compare.
+  final double? qualityScore;
+  final double? sharpnessScore;
+  final double? exposureScore;
+  final double? framingScore;
 
   BatchSpeciesHit? get bestHit => hits.isEmpty ? null : hits.first;
   double get confidence => bestHit?.confidence ?? 0;
@@ -90,6 +100,10 @@ class BatchDetection {
         'hits': hits.map((h) => h.toJson()).toList(),
         if (rawHits.isNotEmpty)
           'rawHits': rawHits.map((h) => h.toJson()).toList(),
+        if (qualityScore != null) 'qualityScore': qualityScore,
+        if (sharpnessScore != null) 'sharpnessScore': sharpnessScore,
+        if (exposureScore != null) 'exposureScore': exposureScore,
+        if (framingScore != null) 'framingScore': framingScore,
       };
 
   factory BatchDetection.fromJson(Map<String, dynamic> json) => BatchDetection(
@@ -106,6 +120,10 @@ class BatchDetection {
             .whereType<Map>()
             .map((e) => BatchSpeciesHit.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
+        qualityScore: (json['qualityScore'] as num?)?.toDouble(),
+        sharpnessScore: (json['sharpnessScore'] as num?)?.toDouble(),
+        exposureScore: (json['exposureScore'] as num?)?.toDouble(),
+        framingScore: (json['framingScore'] as num?)?.toDouble(),
       );
 }
 
@@ -141,6 +159,9 @@ class BatchRecord {
     this.regionLongitude,
     this.regionLabel,
     this.regionSpeciesCount,
+    this.qualityScore,
+    this.isRejected = false,
+    this.isFavorite = false,
   });
 
   final String id;
@@ -168,6 +189,53 @@ class BatchRecord {
   final double? regionLongitude;
   final String? regionLabel;
   final int? regionSpeciesCount;
+
+  /// Overall best-crop quality score (`0..100`) for burst culling.
+  final double? qualityScore;
+
+  /// User culling marks (persisted in `batch_id_records.json`).
+  final bool isRejected;
+  final bool isFavorite;
+
+  /// Best available quality score (record-level or max across detections).
+  double? get effectiveQualityScore {
+    if (qualityScore != null) return qualityScore;
+    double? best;
+    for (final d in detections) {
+      final q = d.qualityScore;
+      if (q != null && (best == null || q > best)) best = q;
+    }
+    return best;
+  }
+
+  BatchRecord copyWith({
+    bool? isRejected,
+    bool? isFavorite,
+    double? qualityScore,
+  }) =>
+      BatchRecord(
+        id: id,
+        sourcePath: sourcePath,
+        sourceName: sourceName,
+        kind: kind,
+        analyzedAt: analyzedAt,
+        topHits: topHits,
+        captureTime: captureTime,
+        latitude: latitude,
+        longitude: longitude,
+        error: error,
+        detectorScore: detectorScore,
+        detections: detections,
+        birdDetected: birdDetected,
+        regionFilterApplied: regionFilterApplied,
+        regionLatitude: regionLatitude,
+        regionLongitude: regionLongitude,
+        regionLabel: regionLabel,
+        regionSpeciesCount: regionSpeciesCount,
+        qualityScore: qualityScore ?? this.qualityScore,
+        isRejected: isRejected ?? this.isRejected,
+        isFavorite: isFavorite ?? this.isFavorite,
+      );
 
   /// Raw top candidate regardless of identification status.
   BatchSpeciesHit? get top => topHits.isEmpty ? null : topHits.first;
@@ -200,6 +268,13 @@ class BatchRecord {
       final t = top;
       if (t == null) return UnidentifiedReason.noResult;
       return t.confidence >= threshold ? null : UnidentifiedReason.belowThreshold;
+    }
+    if (kind == BatchMediaKind.video) {
+      if (birdDetected == true || bestBirdAudioHit != null) return null;
+      if (topHits.isEmpty && detections.isEmpty) {
+        return UnidentifiedReason.noBirdDetected;
+      }
+      return UnidentifiedReason.noResult;
     }
     // Audio
     if (topHits.isEmpty) return UnidentifiedReason.noResult;
@@ -293,6 +368,9 @@ class BatchRecord {
         if (regionLongitude != null) 'regionLongitude': regionLongitude,
         if (regionLabel != null) 'regionLabel': regionLabel,
         if (regionSpeciesCount != null) 'regionSpeciesCount': regionSpeciesCount,
+        if (qualityScore != null) 'qualityScore': qualityScore,
+        if (isRejected) 'isRejected': isRejected,
+        if (isFavorite) 'isFavorite': isFavorite,
       };
 
   factory BatchRecord.fromJson(Map<String, dynamic> json) => BatchRecord(
@@ -326,6 +404,9 @@ class BatchRecord {
         regionLongitude: (json['regionLongitude'] as num?)?.toDouble(),
         regionLabel: json['regionLabel'] as String?,
         regionSpeciesCount: json['regionSpeciesCount'] as int?,
+        qualityScore: (json['qualityScore'] as num?)?.toDouble(),
+        isRejected: json['isRejected'] as bool? ?? false,
+        isFavorite: json['isFavorite'] as bool? ?? false,
       );
 
   static String encodeList(List<BatchRecord> records) =>

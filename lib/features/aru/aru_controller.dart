@@ -413,6 +413,7 @@ class AruController {
           : record.reviewedAt,
       note: existing?.note ?? record.note,
       voiceMemoPath: existing?.voiceMemoPath ?? record.voiceMemoPath,
+      photoPath: existing?.photoPath ?? record.photoPath,
     );
 
     if (closesNow) {
@@ -452,7 +453,8 @@ class AruController {
         a.reviewStatus == b.reviewStatus &&
         a.reviewedAt == b.reviewedAt &&
         a.note == b.note &&
-        a.voiceMemoPath == b.voiceMemoPath;
+        a.voiceMemoPath == b.voiceMemoPath &&
+        a.photoPath == b.photoPath;
   }
 
   void _updateCycleDetectionStats(LiveSession session) {

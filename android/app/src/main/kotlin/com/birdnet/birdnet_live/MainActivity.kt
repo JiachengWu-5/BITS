@@ -66,6 +66,9 @@ class MainActivity: FlutterActivity() {
     private var uploadWorkChannel: UploadWorkChannel? = null
     private var gpsChannel: GpsChannel? = null
     private var gallerySaveChannel: GallerySaveChannel? = null
+    private var mediaSaveChannel: MediaSaveChannel? = null
+    private var mp3EncoderChannel: Mp3EncoderChannel? = null
+    private var videoFrameExtractorChannel: VideoFrameExtractorChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Clear audio ACTION_VIEW data before FlutterActivity derives its
@@ -127,6 +130,15 @@ class MainActivity: FlutterActivity() {
             applicationContext,
             flutterEngine.dartExecutor.binaryMessenger,
         )
+
+        mediaSaveChannel?.dispose()
+        mediaSaveChannel = MediaSaveChannel(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+
+        mp3EncoderChannel?.dispose()
+        mp3EncoderChannel = Mp3EncoderChannel(flutterEngine.dartExecutor.binaryMessenger)
+
+        videoFrameExtractorChannel?.dispose()
+        videoFrameExtractorChannel = VideoFrameExtractorChannel(flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_DESCRIPTION_CHANNEL).setMethodCallHandler { call, result ->
             if (call.method == "getInfo") {
@@ -471,6 +483,12 @@ class MainActivity: FlutterActivity() {
         gpsChannel = null
         gallerySaveChannel?.dispose()
         gallerySaveChannel = null
+        mediaSaveChannel?.dispose()
+        mediaSaveChannel = null
+        mp3EncoderChannel?.dispose()
+        mp3EncoderChannel = null
+        videoFrameExtractorChannel?.dispose()
+        videoFrameExtractorChannel = null
         aruNotificationIntentChannel = null
         quickActionIntentChannel = null
         sharedMediaChannel = null

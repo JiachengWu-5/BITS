@@ -41,6 +41,17 @@ String mimeTypeForSharedPath(String path) {
     case '.ogg':
     case '.oga':
       return 'audio/ogg';
+    case '.mp4':
+      return 'video/mp4';
+    case '.mov':
+      return 'video/quicktime';
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
     case '.zip':
       return 'application/zip';
     case '.json':
