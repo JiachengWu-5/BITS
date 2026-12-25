@@ -162,6 +162,8 @@ class BatchRecord {
     this.qualityScore,
     this.isRejected = false,
     this.isFavorite = false,
+    this.labeledVideoPath,
+    this.labeledVideoStyle,
   });
 
   final String id;
@@ -197,6 +199,15 @@ class BatchRecord {
   final bool isRejected;
   final bool isFavorite;
 
+  /// Optional path to an exported video with burned-in per-frame annotations.
+  final String? labeledVideoPath;
+
+  /// Label style used when [labeledVideoPath] was rendered (`regular`/`endfield`).
+  final String? labeledVideoStyle;
+
+  bool get hasLabeledVideo =>
+      labeledVideoPath != null && labeledVideoPath!.isNotEmpty;
+
   /// Best available quality score (record-level or max across detections).
   double? get effectiveQualityScore {
     if (qualityScore != null) return qualityScore;
@@ -212,6 +223,11 @@ class BatchRecord {
     bool? isRejected,
     bool? isFavorite,
     double? qualityScore,
+    String? labeledVideoPath,
+    String? labeledVideoStyle,
+    List<BatchSpeciesHit>? topHits,
+    List<BatchDetection>? detections,
+    bool? birdDetected,
   }) =>
       BatchRecord(
         id: id,
@@ -219,14 +235,14 @@ class BatchRecord {
         sourceName: sourceName,
         kind: kind,
         analyzedAt: analyzedAt,
-        topHits: topHits,
+        topHits: topHits ?? this.topHits,
         captureTime: captureTime,
         latitude: latitude,
         longitude: longitude,
         error: error,
         detectorScore: detectorScore,
-        detections: detections,
-        birdDetected: birdDetected,
+        detections: detections ?? this.detections,
+        birdDetected: birdDetected ?? this.birdDetected,
         regionFilterApplied: regionFilterApplied,
         regionLatitude: regionLatitude,
         regionLongitude: regionLongitude,
@@ -235,6 +251,8 @@ class BatchRecord {
         qualityScore: qualityScore ?? this.qualityScore,
         isRejected: isRejected ?? this.isRejected,
         isFavorite: isFavorite ?? this.isFavorite,
+        labeledVideoPath: labeledVideoPath ?? this.labeledVideoPath,
+        labeledVideoStyle: labeledVideoStyle ?? this.labeledVideoStyle,
       );
 
   /// Raw top candidate regardless of identification status.
@@ -371,6 +389,8 @@ class BatchRecord {
         if (qualityScore != null) 'qualityScore': qualityScore,
         if (isRejected) 'isRejected': isRejected,
         if (isFavorite) 'isFavorite': isFavorite,
+        if (hasLabeledVideo) 'labeledVideoPath': labeledVideoPath,
+        if (labeledVideoStyle != null) 'labeledVideoStyle': labeledVideoStyle,
       };
 
   factory BatchRecord.fromJson(Map<String, dynamic> json) => BatchRecord(
@@ -407,6 +427,8 @@ class BatchRecord {
         qualityScore: (json['qualityScore'] as num?)?.toDouble(),
         isRejected: json['isRejected'] as bool? ?? false,
         isFavorite: json['isFavorite'] as bool? ?? false,
+        labeledVideoPath: json['labeledVideoPath'] as String?,
+        labeledVideoStyle: json['labeledVideoStyle'] as String?,
       );
 
   static String encodeList(List<BatchRecord> records) =>

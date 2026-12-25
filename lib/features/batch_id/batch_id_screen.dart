@@ -20,6 +20,8 @@ import 'phone_query.dart';
 import 'region_distribution.dart';
 import 'region_setting_dialog.dart';
 import 'shared_region.dart';
+import 'video_label_screen.dart';
+import '../../shared/utils/uuid.dart';
 
 /// Default confidence threshold. On the user's 25 sample photos, with the app's
 /// own preprocessing, confident bird crops scored >= 0.58 while detected but
@@ -212,6 +214,34 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
       });
     }
     return removed;
+  }
+
+  Future<void> _openVideoLabeler() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => VideoLabelScreen(
+          regionLat: _manualLat,
+          regionLng: _manualLng,
+          priorType: _priorType,
+          manualWeek: _manualWeek,
+          onCompleted: (res) async {
+            final record = BatchRecord(
+              id: generateUuidV4(),
+              sourcePath: res.inputPath,
+              sourceName: res.inputPath.split(RegExp(r'[/\\]')).last,
+              kind: BatchMediaKind.video,
+              analyzedAt: DateTime.now(),
+              topHits: res.topHits,
+              detections: res.bestDetections,
+              birdDetected: res.detectedFrames > 0,
+              labeledVideoPath: res.outputPath,
+              labeledVideoStyle: res.style.name,
+            );
+            await _controller.addRecord(record);
+          },
+        ),
+      ),
+    );
   }
 
 
@@ -618,6 +648,11 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   icon: const Icon(Icons.map_outlined),
                 ),
                 IconButton(
+                  tooltip: '视频逐帧标注',
+                  onPressed: busy ? null : _openVideoLabeler,
+                  icon: const Icon(Icons.movie_filter_outlined),
+                ),
+                IconButton(
                   tooltip: '生成观鸟总结海报',
                   onPressed: store == null || store.records.isEmpty
                       ? null
@@ -752,6 +787,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onToggleSelect: _toggleSelected,
                   onLongPressSelect: _enterSelectionWith,
                   onDeleteRecord: _deleteSingleRecord,
+                  onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -776,6 +812,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onToggleSelect: _toggleSelected,
                   onLongPressSelect: _enterSelectionWith,
                   onDeleteRecord: _deleteSingleRecord,
+                  onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -791,6 +828,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onToggleSelect: _toggleSelected,
                   onLongPressSelect: _enterSelectionWith,
                   onDeleteRecord: _deleteSingleRecord,
+                  onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -811,6 +849,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onToggleSelect: _toggleSelected,
                   onLongPressSelect: _enterSelectionWith,
                   onDeleteRecord: _deleteSingleRecord,
+                  onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -907,6 +946,7 @@ class _RecordsList extends StatelessWidget {
     this.onToggleSelect,
     this.onLongPressSelect,
     this.onDeleteRecord,
+    this.onAttachLabeledVideo,
     required this.onReanalyzeWithLocation,
     required this.onToggleFavorite,
     required this.onToggleRejected,
@@ -921,6 +961,14 @@ class _RecordsList extends StatelessWidget {
   final ValueChanged<String>? onToggleSelect;
   final ValueChanged<String>? onLongPressSelect;
   final Future<bool> Function(BatchRecord record)? onDeleteRecord;
+  final Future<BatchRecord> Function(
+    BatchRecord record, {
+    required String labeledVideoPath,
+    required String style,
+    List<BatchSpeciesHit>? topHits,
+    List<BatchDetection>? detections,
+    bool? birdDetected,
+  })? onAttachLabeledVideo;
   final Future<BatchRecord?> Function(
     BatchRecord record,
     double? lat,
@@ -960,6 +1008,7 @@ class _RecordsList extends StatelessWidget {
             ? null
             : () => onLongPressSelect!(records[i].id),
         onDelete: onDeleteRecord,
+        onAttachLabeledVideo: onAttachLabeledVideo,
         onReanalyzeWithLocation: onReanalyzeWithLocation,
         onToggleFavorite: onToggleFavorite,
         onToggleRejected: onToggleRejected,
@@ -1153,6 +1202,7 @@ class _GroupedList extends StatelessWidget {
     this.onToggleSelect,
     this.onLongPressSelect,
     this.onDeleteRecord,
+    this.onAttachLabeledVideo,
     required this.onReanalyzeWithLocation,
     required this.onToggleFavorite,
     required this.onToggleRejected,
@@ -1167,6 +1217,14 @@ class _GroupedList extends StatelessWidget {
   final ValueChanged<String>? onToggleSelect;
   final ValueChanged<String>? onLongPressSelect;
   final Future<bool> Function(BatchRecord record)? onDeleteRecord;
+  final Future<BatchRecord> Function(
+    BatchRecord record, {
+    required String labeledVideoPath,
+    required String style,
+    List<BatchSpeciesHit>? topHits,
+    List<BatchDetection>? detections,
+    bool? birdDetected,
+  })? onAttachLabeledVideo;
   final Future<BatchRecord?> Function(
     BatchRecord record,
     double? lat,
@@ -1208,6 +1266,7 @@ class _GroupedList extends StatelessWidget {
                           ? null
                           : () => onLongPressSelect!(r.id),
                       onDelete: onDeleteRecord,
+                      onAttachLabeledVideo: onAttachLabeledVideo,
                       onReanalyzeWithLocation: onReanalyzeWithLocation,
                       onToggleFavorite: onToggleFavorite,
                       onToggleRejected: onToggleRejected,
@@ -1262,6 +1321,7 @@ class RecordTile extends ConsumerWidget {
     this.onToggleFavorite,
     this.onToggleRejected,
     this.onDelete,
+    this.onAttachLabeledVideo,
     this.selectionMode = false,
     this.selected = false,
     this.onToggleSelect,
@@ -1283,6 +1343,14 @@ class RecordTile extends ConsumerWidget {
   final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
   final Future<bool> Function(BatchRecord record)? onDelete;
+  final Future<BatchRecord> Function(
+    BatchRecord record, {
+    required String labeledVideoPath,
+    required String style,
+    List<BatchSpeciesHit>? topHits,
+    List<BatchDetection>? detections,
+    bool? birdDetected,
+  })? onAttachLabeledVideo;
   final bool selectionMode;
   final bool selected;
   final VoidCallback? onToggleSelect;
@@ -1336,6 +1404,7 @@ class RecordTile extends ConsumerWidget {
             if (record.captureTime != null) '拍摄 ${record.captureTime}',
             if (record.latitude != null && record.longitude != null)
               'GPS ${record.latitude!.toStringAsFixed(5)}, ${record.longitude!.toStringAsFixed(5)}',
+            if (record.hasLabeledVideo) '已生成带标注视频',
             if (record.error != null) record.error!,
           ].join('\n'),
         ),
@@ -1360,6 +1429,7 @@ class RecordTile extends ConsumerWidget {
                       onToggleFavorite: onToggleFavorite,
                       onToggleRejected: onToggleRejected,
                       onDelete: onDelete,
+                      onAttachLabeledVideo: onAttachLabeledVideo,
                       compareCandidates: compareCandidates,
                     ),
                   ),

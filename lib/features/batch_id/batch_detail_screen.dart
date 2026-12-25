@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/services/media_save_service.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
+import '../../shared/widgets/in_app_video_player.dart';
 import 'annotated_photo_export.dart';
 import 'annotated_photo_fullscreen.dart';
 import 'batch_location_dialog.dart';
@@ -24,6 +25,7 @@ import 'batch_compare_screen.dart';
 import 'batch_record.dart';
 import 'photo_with_boxes.dart';
 import 'region_distribution.dart';
+import 'video_label_screen.dart';
 
 import 'detection_box_painter.dart';
 export 'detection_box_painter.dart';
@@ -40,6 +42,7 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     this.onToggleFavorite,
     this.onToggleRejected,
     this.onDelete,
+    this.onAttachLabeledVideo,
     this.compareCandidates = const [],
   });
 
@@ -59,6 +62,14 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
   final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
   final Future<bool> Function(BatchRecord record)? onDelete;
+  final Future<BatchRecord> Function(
+    BatchRecord record, {
+    required String labeledVideoPath,
+    required String style,
+    List<BatchSpeciesHit>? topHits,
+    List<BatchDetection>? detections,
+    bool? birdDetected,
+  })? onAttachLabeledVideo;
   final List<BatchRecord> compareCandidates;
 
   @override
@@ -93,6 +104,76 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     }
   }
   bool _exportingMedia = false;
+  bool _showLabeledVideo = true;
+
+  Future<void> _saveVideoFile(String videoPath) async {
+    if (_exportingMedia || videoPath.isEmpty) return;
+    setState(() => _exportingMedia = true);
+    try {
+      final saved = await MediaSaveService.saveFile(
+        videoPath,
+        fileName: p.basename(videoPath),
+        mimeType: mimeTypeForSharedPath(videoPath),
+        subfolder: 'BITS',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已保存到 $saved')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('保存失败：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _exportingMedia = false);
+    }
+  }
+
+  Future<void> _openVideoLabeler() async {
+    final r = _record;
+    if (r.sourcePath.isEmpty || !File(r.sourcePath).existsSync()) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => VideoLabelScreen(
+          initialVideoPath: r.sourcePath,
+          initialLabeledPath: r.labeledVideoPath,
+          initialTitle: r.sourceName,
+          regionLat: r.regionLatitude ?? r.latitude,
+          regionLng: r.regionLongitude ?? r.longitude,
+          priorType: widget.initialPriorType,
+          manualWeek: widget.initialWeek,
+          onCompleted: (res) async {
+            if (widget.onAttachLabeledVideo != null) {
+              final updated = await widget.onAttachLabeledVideo!(
+                _record,
+                labeledVideoPath: res.outputPath,
+                style: res.style.name,
+                topHits: res.topHits.isNotEmpty ? res.topHits : null,
+                detections:
+                    res.bestDetections.isNotEmpty ? res.bestDetections : null,
+                birdDetected: res.detectedFrames > 0 ? true : null,
+              );
+              if (mounted) {
+                setState(() {
+                  _record = updated;
+                  _showLabeledVideo = true;
+                });
+              }
+            } else if (mounted) {
+              setState(() {
+                _record = _record.copyWith(
+                  labeledVideoPath: res.outputPath,
+                  labeledVideoStyle: res.style.name,
+                );
+                _showLabeledVideo = true;
+              });
+            }
+          },
+        ),
+      ),
+    );
+  }
 
   Future<void> _saveCurrentFile() async {
     if (_exportingMedia || _record.sourcePath.isEmpty) return;
@@ -459,7 +540,102 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                 ],
               ),
             ),
-          if (!isPhoto && r.sourcePath.isNotEmpty && file.existsSync())
+          if (isVideo && r.sourcePath.isNotEmpty && file.existsSync()) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: InlineVideoPlayer(
+                videoPath: (r.hasLabeledVideo &&
+                        File(r.labeledVideoPath!).existsSync() &&
+                        _showLabeledVideo)
+                    ? r.labeledVideoPath!
+                    : r.sourcePath,
+                title: (r.hasLabeledVideo && _showLabeledVideo)
+                    ? '带标注 · ${r.sourceName}'
+                    : r.sourceName,
+                maxHeight: 300,
+              ),
+            ),
+            if (r.hasLabeledVideo && File(r.labeledVideoPath!).existsSync())
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('带标注视频'),
+                      selected: _showLabeledVideo,
+                      onSelected: (_) =>
+                          setState(() => _showLabeledVideo = true),
+                    ),
+                    ChoiceChip(
+                      label: const Text('原视频'),
+                      selected: !_showLabeledVideo,
+                      onSelected: (_) =>
+                          setState(() => _showLabeledVideo = false),
+                    ),
+                  ],
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ActionChip(
+                    avatar: const Icon(Icons.movie_filter_outlined, size: 18),
+                    label: Text(
+                      (r.hasLabeledVideo &&
+                              File(r.labeledVideoPath!).existsSync())
+                          ? '重新逐帧标注'
+                          : '逐帧标注视频',
+                    ),
+                    onPressed: _exportingMedia ? null : _openVideoLabeler,
+                  ),
+                  if (r.hasLabeledVideo &&
+                      File(r.labeledVideoPath!).existsSync()) ...[
+                    ActionChip(
+                      avatar: const Icon(Icons.download_outlined, size: 18),
+                      label: const Text('保存带标注视频'),
+                      onPressed: _exportingMedia
+                          ? null
+                          : () => _saveVideoFile(r.labeledVideoPath!),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(Icons.share_outlined, size: 18),
+                      label: const Text('导出带标注 (.mp4)'),
+                      onPressed: _exportingMedia
+                          ? null
+                          : () => SharePlus.instance.share(
+                                shareParamsForFile(r.labeledVideoPath!),
+                              ),
+                    ),
+                  ],
+                  ActionChip(
+                    avatar: const Icon(Icons.download_for_offline_outlined,
+                        size: 18),
+                    label: const Text('保存原视频'),
+                    onPressed: _exportingMedia ? null : _saveCurrentFile,
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.share_outlined, size: 18),
+                    label: const Text('分享原视频'),
+                    onPressed: _exportingMedia
+                        ? null
+                        : () => SharePlus.instance.share(
+                              shareParamsForFile(r.sourcePath),
+                            ),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.audiotrack, size: 18),
+                    label: const Text('提取音轨 MP3'),
+                    onPressed: _exportingMedia ? null : _shareAudioAsMp3,
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (!isPhoto && !isVideo && r.sourcePath.isNotEmpty && file.existsSync())
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Wrap(

@@ -69,6 +69,7 @@ class MainActivity: FlutterActivity() {
     private var mediaSaveChannel: MediaSaveChannel? = null
     private var mp3EncoderChannel: Mp3EncoderChannel? = null
     private var videoFrameExtractorChannel: VideoFrameExtractorChannel? = null
+    private var nativeVideoPlayerChannel: NativeVideoPlayerChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Clear audio ACTION_VIEW data before FlutterActivity derives its
@@ -139,6 +140,12 @@ class MainActivity: FlutterActivity() {
 
         videoFrameExtractorChannel?.dispose()
         videoFrameExtractorChannel = VideoFrameExtractorChannel(flutterEngine.dartExecutor.binaryMessenger)
+
+        nativeVideoPlayerChannel?.dispose()
+        nativeVideoPlayerChannel = NativeVideoPlayerChannel(
+            flutterEngine.renderer,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_DESCRIPTION_CHANNEL).setMethodCallHandler { call, result ->
             if (call.method == "getInfo") {
@@ -489,6 +496,8 @@ class MainActivity: FlutterActivity() {
         mp3EncoderChannel = null
         videoFrameExtractorChannel?.dispose()
         videoFrameExtractorChannel = null
+        nativeVideoPlayerChannel?.dispose()
+        nativeVideoPlayerChannel = null
         aruNotificationIntentChannel = null
         quickActionIntentChannel = null
         sharedMediaChannel = null

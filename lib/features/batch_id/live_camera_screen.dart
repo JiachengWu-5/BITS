@@ -15,6 +15,7 @@ import '../history/services/share_file_params.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/services/media_save_service.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
+import '../../shared/widgets/in_app_video_player.dart';
 import '../explore/widgets/species_info_overlay.dart';
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
@@ -512,6 +513,14 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
                       subtitle: Text(
                           '${f.uri.pathSegments.last.endsWith('_labeled.mp4') ? '带框和标签' : '不带框'} · '
                           '${(f.lengthSync() / 1024 / 1024).toStringAsFixed(1)} MB'),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => FullScreenVideoPlayerScreen(
+                            videoPath: f.path,
+                            title: f.uri.pathSegments.last,
+                          ),
+                        ),
+                      ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [

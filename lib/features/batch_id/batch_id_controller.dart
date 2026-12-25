@@ -807,6 +807,31 @@ class BatchIdController extends ChangeNotifier {
   Future<bool> deleteRecord(String id) async =>
       (await deleteRecords([id])) > 0;
 
+  /// Persists the path of a rendered annotated video onto [record] and updates
+  /// listeners immediately.
+  Future<BatchRecord> attachLabeledVideo(
+    BatchRecord record, {
+    required String labeledVideoPath,
+    required String style,
+    List<BatchSpeciesHit>? topHits,
+    List<BatchDetection>? detections,
+    bool? birdDetected,
+  }) async {
+    await ensureStore();
+    final updated = record.copyWith(
+      labeledVideoPath: labeledVideoPath,
+      labeledVideoStyle: style,
+      topHits: (topHits != null && topHits.isNotEmpty) ? topHits : null,
+      detections: (detections != null && detections.isNotEmpty) ? detections : null,
+      birdDetected: birdDetected,
+    );
+    await store!.replaceRecord(updated);
+    final idx = lastRun.indexWhere((r) => r.id == updated.id);
+    if (idx >= 0) lastRun[idx] = updated;
+    notifyListeners();
+    return updated;
+  }
+
   /// Builds a photo record from an OSEA result (shared by batch and live camera).
   static BatchRecord recordFromImageResult(
     OseaImageResult result, {

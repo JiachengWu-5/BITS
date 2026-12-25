@@ -121,8 +121,15 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
         var rotation = if (inFormat.containsKey(MediaFormat.KEY_ROTATION)) inFormat.getInteger(MediaFormat.KEY_ROTATION) else rotationOf(input)
         rotation = ((rotation % 360) + 360) % 360
         val swap = rotation == 90 || rotation == 270
-        val outW = (if (swap) srcH else srcW) and 1.inv()
-        val outH = (if (swap) srcW else srcH) and 1.inv()
+        val rawOutW = max(2, if (swap) srcH else srcW)
+        val rawOutH = max(2, if (swap) srcW else srcH)
+        // Cap oversized (e.g. 4K) imported videos to 1080p so MediaCodec stays
+        // fast and avoids OOM while preserving crisp full-HD output.
+        val longestRaw = max(rawOutW, rawOutH)
+        val scaleFactor = if (longestRaw > 1920) 1920f / longestRaw.toFloat() else 1f
+        val outW = max(2, (rawOutW * scaleFactor).toInt()) and 1.inv()
+        val outH = max(2, (rawOutH * scaleFactor).toInt()) and 1.inv()
+        val needsTransform = rotation != 0 || outW != srcW || outH != srcH
         val durationUs = if (inFormat.containsKey(MediaFormat.KEY_DURATION)) inFormat.getLong(MediaFormat.KEY_DURATION) else 0L
         val fps = if (inFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) try { inFormat.getInteger(MediaFormat.KEY_FRAME_RATE) } catch (_: Throwable) { 30 } else 30
         val bitrate = max(6_000_000, (outW.toLong() * outH.toLong() * fps * 0.25).toInt()).coerceAtMost(18_000_000)
@@ -176,6 +183,9 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
                         postTranslate(0f, srcW.toFloat())
                     }
                 }
+                if (outW != rawOutW || outH != rawOutH) {
+                    postScale(outW.toFloat() / rawOutW.toFloat(), outH.toFloat() / rawOutH.toFloat())
+                }
             }
             var argbCanvas: Canvas? = null
             var rotatedCanvas: Canvas? = null
@@ -215,7 +225,7 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
                             img.close()
                             val drawn: Bitmap
                             val drawnCanvas: Canvas
-                            if (rotation != 0) {
+                            if (needsTransform) {
                                 if (rotatedBmp == null) {
                                     rotatedBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
                                     rotatedCanvas = Canvas(rotatedBmp!!)
@@ -515,9 +525,14 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
             val outV = muxer.addTrack(vEx.getTrackFormat(vt))
             var outA = -1
             if (audioTrack >= 0) {
-                aEx.setDataSource(original)
-                aEx.selectTrack(audioTrack)
-                outA = muxer.addTrack(aEx.getTrackFormat(audioTrack))
+                try {
+                    aEx.setDataSource(original)
+                    aEx.selectTrack(audioTrack)
+                    outA = muxer.addTrack(aEx.getTrackFormat(audioTrack))
+                } catch (e: Throwable) {
+                    Log.w(TAG, "skipping audio track incompatible with mp4 muxer", e)
+                    outA = -1
+                }
             }
             muxer.start()
             val buf = ByteBuffer.allocate(4 * 1024 * 1024)
@@ -535,7 +550,13 @@ class VideoOverlayBurner(messenger: BinaryMessenger) {
                 }
             }
             copy(vEx, outV)
-            if (outA >= 0) copy(aEx, outA)
+            if (outA >= 0) {
+                try {
+                    copy(aEx, outA)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "audio remux interrupted; keeping video track", e)
+                }
+            }
             muxer.stop()
         } finally {
             try { muxer?.release() } catch (_: Throwable) {}
