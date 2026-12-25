@@ -19,7 +19,11 @@ class BatchStore {
 
   static Future<BatchStore> open() async {
     final dir = await getApplicationDocumentsDirectory();
-    final file = File('${dir.path}/batch_id_records.json');
+    return openFile(File('${dir.path}/batch_id_records.json'));
+  }
+
+  /// Opens a [BatchStore] backed by an explicit [file] (used by tests).
+  static Future<BatchStore> openFile(File file) async {
     final store = BatchStore._(file);
     if (await file.exists()) {
       try {
@@ -47,6 +51,23 @@ class BatchStore {
     }
     await _persist();
   }
+
+  /// Removes every record whose [BatchRecord.id] is in [ids] and persists if
+  /// anything changed. Returns the number of removed records.
+  Future<int> removeByIds(Iterable<String> ids) async {
+    final target = ids.toSet();
+    if (target.isEmpty) return 0;
+    final before = _records.length;
+    _records.removeWhere((r) => target.contains(r.id));
+    final removed = before - _records.length;
+    if (removed > 0) {
+      await _persist();
+    }
+    return removed;
+  }
+
+  /// Removes a single record by [id]. Returns `true` if a record was removed.
+  Future<bool> removeById(String id) async => (await removeByIds([id])) > 0;
 
   Future<void> clear() async {
     _records.clear();

@@ -144,8 +144,8 @@ class _BatchCompareScreenState extends State<BatchCompareScreen> {
                           : () => _toggleRej(isFirst),
                       icon: Icon(
                         r.isRejected
-                            ? Icons.delete_forever
-                            : Icons.delete_outline,
+                            ? Icons.thumb_down
+                            : Icons.thumb_down_outlined,
                         color: r.isRejected ? Colors.redAccent : Colors.white70,
                         size: 18,
                       ),

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,6 +25,7 @@ import 'batch_record.dart';
 import 'photo_with_boxes.dart';
 import 'region_distribution.dart';
 
+import 'detection_box_painter.dart';
 export 'detection_box_painter.dart';
 export 'photo_with_boxes.dart';
 
@@ -37,6 +39,7 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     this.onReanalyzeWithLocation,
     this.onToggleFavorite,
     this.onToggleRejected,
+    this.onDelete,
     this.compareCandidates = const [],
   });
 
@@ -55,6 +58,7 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
   onReanalyzeWithLocation;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
+  final Future<bool> Function(BatchRecord record)? onDelete;
   final List<BatchRecord> compareCandidates;
 
   @override
@@ -193,6 +197,37 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     if (mounted) setState(() => _record = updated);
   }
 
+  Future<void> _confirmDeleteRecord() async {
+    final cb = widget.onDelete;
+    if (cb == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除此条识别记录？'),
+        content: const Text('只清除本机批量识别存档，不删除手机原文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final removed = await cb(_record);
+    if (removed && mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
   void _openFullScreen() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -305,8 +340,17 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
               tooltip: r.isRejected ? '恢复' : '标记废片',
               onPressed: _toggleRej,
               icon: Icon(
-                r.isRejected ? Icons.delete_forever : Icons.delete_outline,
+                r.isRejected ? Icons.thumb_down : Icons.thumb_down_outlined,
                 color: r.isRejected ? Colors.redAccent : null,
+              ),
+            ),
+          if (widget.onDelete != null)
+            IconButton(
+              tooltip: '删除此记录',
+              onPressed: _confirmDeleteRecord,
+              icon: Icon(
+                Icons.delete_outline,
+                color: Theme.of(context).colorScheme.error,
               ),
             ),
           if (r.sourcePath.isNotEmpty && file.existsSync())
@@ -555,7 +599,7 @@ class _DetectionTile extends StatelessWidget {
   }
 }
 
-class _FullScreenPhotoViewer extends StatefulWidget {
+class _FullScreenPhotoViewer extends ConsumerStatefulWidget {
   const _FullScreenPhotoViewer({
     required this.record,
     required this.onSave,
@@ -569,11 +613,91 @@ class _FullScreenPhotoViewer extends StatefulWidget {
   final Future<void> Function()? onToggleRejected;
 
   @override
-  State<_FullScreenPhotoViewer> createState() => _FullScreenPhotoViewerState();
+  ConsumerState<_FullScreenPhotoViewer> createState() =>
+      _FullScreenPhotoViewerState();
 }
 
-class _FullScreenPhotoViewerState extends State<_FullScreenPhotoViewer> {
+class _FullScreenPhotoViewerState
+    extends ConsumerState<_FullScreenPhotoViewer> {
   bool _zoomToBird = false;
+  bool _busy = false;
+  late bool _favorite = widget.record.isFavorite;
+
+  Future<File> _renderLabeledPng(DetectionLabelStyle style) async {
+    final r = widget.record;
+    final bytes = await File(r.sourcePath).readAsBytes();
+    final codec = await ui.instantiateImageCodec(bytes);
+    ui.Image? src;
+    ui.Image? rendered;
+    try {
+      final frame = await codec.getNextFrame();
+      src = frame.image;
+      final w = src.width;
+      final h = src.height;
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawImage(src, Offset.zero, Paint());
+      final refSide = math.max(w, h).toDouble();
+      final painter = DetectionBoxPainter(
+        detections: r.detections,
+        threshold: 0.0,
+        style: style,
+        strokeWidth: (refSide / 400.0).clamp(2.5, 16.0),
+        fontSize: (refSide / 55.0).clamp(16.0, 72.0),
+      );
+      painter.paint(canvas, Size(w.toDouble(), h.toDouble()));
+      final picture = recorder.endRecording();
+      rendered = await picture.toImage(w, h);
+      final data = await rendered.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) {
+        throw StateError('无法编码标注图片');
+      }
+      final tmp = await getTemporaryDirectory();
+      final outDir = Directory(p.join(tmp.path, 'labeled_photos'));
+      if (!outDir.existsSync()) outDir.createSync(recursive: true);
+      final stem = p.basenameWithoutExtension(r.sourceName);
+      final out = File(p.join(outDir.path, '${stem}_labeled.png'));
+      await out.writeAsBytes(data.buffer.asUint8List(), flush: true);
+      return out;
+    } finally {
+      src?.dispose();
+      rendered?.dispose();
+    }
+  }
+
+  Future<void> _handleSaveAction(String action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      if (action == 'save_original') {
+        await widget.onSave();
+        return;
+      }
+      final style = ref.read(detectionLabelStyleProvider);
+      final labeled = await _renderLabeledPng(style);
+      if (action == 'save_labeled') {
+        final saved = await MediaSaveService.saveFile(
+          labeled.path,
+          fileName: p.basename(labeled.path),
+          mimeType: 'image/png',
+          subfolder: 'BITS',
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已保存带标注图到 $saved')),
+        );
+      } else if (action == 'share_labeled') {
+        await SharePlus.instance.share(shareParamsForFile(labeled.path));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('操作失败：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -620,6 +744,7 @@ class _FullScreenPhotoViewerState extends State<_FullScreenPhotoViewer> {
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          const DetectionLabelStyleToggleButton(onDark: true),
           if (det != null)
             IconButton(
               tooltip: _zoomToBird ? '恢复全图' : '鸟体 100% 放大',
@@ -630,27 +755,61 @@ class _FullScreenPhotoViewerState extends State<_FullScreenPhotoViewer> {
             ),
           if (widget.onToggleFavorite != null)
             IconButton(
-              tooltip: '精选',
+              tooltip: _favorite ? '取消精选' : '标记精选',
               onPressed: () async {
                 await widget.onToggleFavorite!();
-                if (mounted) setState(() {});
+                if (mounted) setState(() => _favorite = !_favorite);
               },
-              icon: const Icon(Icons.star_outline),
+              icon: Icon(
+                _favorite ? Icons.star : Icons.star_border,
+                color: _favorite ? Colors.amber : null,
+              ),
             ),
-          if (widget.onToggleRejected != null)
-            IconButton(
-              tooltip: '标废',
-              onPressed: () async {
-                await widget.onToggleRejected!();
-                if (mounted) setState(() {});
-              },
-              icon: const Icon(Icons.delete_outline),
+          if (file.existsSync())
+            PopupMenuButton<String>(
+              tooltip: '保存 / 分享',
+              enabled: !_busy,
+              onSelected: _handleSaveAction,
+              icon: _busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.download_outlined),
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'save_labeled',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.auto_awesome_outlined),
+                    title: Text('保存带标注图到相册'),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'save_original',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.photo_outlined),
+                    title: Text('保存原图到相册'),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'share_labeled',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.share_outlined),
+                    title: Text('分享带标注图'),
+                  ),
+                ),
+              ],
             ),
-          IconButton(
-            tooltip: '保存到相册',
-            onPressed: widget.onSave,
-            icon: const Icon(Icons.download_outlined),
-          ),
         ],
       ),
       body: content,

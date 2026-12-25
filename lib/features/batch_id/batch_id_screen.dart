@@ -39,6 +39,8 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
   late final BatchIdController _controller;
   late final TabController _tabs;
   double _threshold = kDefaultBatchThreshold;
+  bool _selecting = false;
+  final Set<String> _selectedIds = {};
   RegionFilterMode _regionMode = RegionFilterMode.followSettings;
   GeoPriorType _priorType = GeoPriorType.spatiotemporal;
   double? _manualLat;
@@ -54,6 +56,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
     _controller = BatchIdController();
     _tabs = TabController(length: 6, vsync: this);
     _controller.addListener(_onChanged);
+    _tabs.addListener(_onChanged);
     _controller.ensureStore();
     _loadThreshold();
     _loadRegion();
@@ -83,9 +86,132 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
   @override
   void dispose() {
     _controller.removeListener(_onChanged);
+    _tabs.removeListener(_onChanged);
     _controller.dispose();
     _tabs.dispose();
     super.dispose();
+  }
+
+  void _enterSelectionWith(String id) {
+    setState(() {
+      _selecting = true;
+      _selectedIds.add(id);
+    });
+  }
+
+  void _toggleSelected(String id) {
+    setState(() {
+      if (!_selectedIds.remove(id)) {
+        _selectedIds.add(id);
+      }
+      if (_selectedIds.isEmpty) {
+        _selecting = false;
+      }
+    });
+  }
+
+  void _exitSelection() {
+    setState(() {
+      _selecting = false;
+      _selectedIds.clear();
+    });
+  }
+
+  Set<String> _visibleIdsForActiveTab(BatchStore? store) {
+    if (store == null) return const {};
+    return switch (_tabs.index) {
+      0 => store.records.map((r) => r.id).toSet(),
+      1 => {
+          for (final g in groupBurstPhotos(store.records))
+            for (final r in g.records) r.id,
+        },
+      2 => {
+          for (final list in store.groupBySpecies(threshold: _threshold).values)
+            for (final r in list) r.id,
+        },
+      3 => {
+          for (final list in store.groupByDate().values)
+            for (final r in list) r.id,
+        },
+      5 => store.unidentified(_threshold).map((r) => r.id).toSet(),
+      _ => store.records.map((r) => r.id).toSet(),
+    };
+  }
+
+  void _toggleSelectAll(BatchStore? store) {
+    final visible = _visibleIdsForActiveTab(store);
+    if (visible.isEmpty) return;
+    final allSelected = visible.every(_selectedIds.contains);
+    setState(() {
+      if (allSelected) {
+        _selectedIds.removeAll(visible);
+      } else {
+        _selectedIds.addAll(visible);
+      }
+    });
+  }
+
+  void _selectAllRejected(BatchStore? store) {
+    if (store == null) return;
+    final rejectedIds = store.records
+        .where((r) => r.isRejected)
+        .map((r) => r.id)
+        .toSet();
+    if (rejectedIds.isEmpty) return;
+    setState(() {
+      _selecting = true;
+      _selectedIds
+        ..clear()
+        ..addAll(rejectedIds);
+    });
+  }
+
+  Future<void> _confirmAndDeleteIds(Set<String> ids) async {
+    if (ids.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除已选的 ${ids.length} 条识别记录？'),
+        content: const Text(
+          '只清除本机批量识别存档，不删除手机原图/原录音，也不影响录音会话。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final removed = await _controller.deleteRecords(ids);
+    if (!mounted) return;
+    setState(() {
+      _selectedIds.removeAll(ids);
+      _selecting = false;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已删除 $removed 条记录')),
+    );
+  }
+
+  Future<bool> _deleteSingleRecord(BatchRecord record) async {
+    final removed = await _controller.deleteRecord(record.id);
+    if (removed && mounted) {
+      setState(() {
+        _selectedIds.remove(record.id);
+        if (_selectedIds.isEmpty) _selecting = false;
+      });
+    }
+    return removed;
   }
 
 
@@ -417,9 +543,23 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
     final busy = _controller.phase == BatchIdPhase.loading ||
         _controller.phase == BatchIdPhase.running;
     final unidentifiedCount = store?.unidentified(_threshold).length ?? 0;
+    final visibleIds = _visibleIdsForActiveTab(store);
+    final allVisibleSelected =
+        visibleIds.isNotEmpty && visibleIds.every(_selectedIds.contains);
+    final hasRejected = store?.records.any((r) => r.isRejected) ?? false;
+    final errorColor = Theme.of(context).colorScheme.error;
     return Scaffold(
       appBar: AppBar(
-        title: Text('批量识别 · ' + _regionLabel),
+        leading: _selecting
+            ? IconButton(
+                tooltip: '取消选择',
+                onPressed: _exitSelection,
+                icon: const Icon(Icons.close),
+              )
+            : null,
+        title: _selecting
+            ? Text('已选 ${_selectedIds.length} 项')
+            : Text('批量识别 · ' + _regionLabel),
         bottom: TabBar(
           controller: _tabs,
           isScrollable: true,
@@ -432,119 +572,168 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
             Tab(text: '未识别（$unidentifiedCount）'),
           ],
         ),
-        actions: [
-          IconButton(
-            tooltip: '观鸟足迹地图',
-            onPressed: store == null || store.records.isEmpty
-                ? null
-                : () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => BatchFootprintMapScreen(
-                          records: store.records,
-                          threshold: _threshold,
-                        ),
-                      ),
-                    ),
-            icon: const Icon(Icons.map_outlined),
-          ),
-          IconButton(
-            tooltip: '生成观鸟总结海报',
-            onPressed: store == null || store.records.isEmpty
-                ? null
-                : () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => BatchSummaryPosterScreen(
-                          records: store.records,
-                          lifeList: store.lifeList(threshold: _threshold),
-                          threshold: _threshold,
-                        ),
-                      ),
-                    ),
-            icon: const Icon(Icons.auto_awesome_outlined),
-          ),
-          IconButton(
-            tooltip: _regionLabel,
-            onPressed: busy ? null : _editRegion,
-            icon: Icon(
-              _regionMode == RegionFilterMode.off
-                  ? Icons.public
-                  : Icons.travel_explore,
+        actions: _selecting
+            ? [
+                IconButton(
+                  tooltip: allVisibleSelected ? '取消全选' : '全选当前页',
+                  onPressed: visibleIds.isEmpty
+                      ? null
+                      : () => _toggleSelectAll(store),
+                  icon: Icon(
+                    allVisibleSelected ? Icons.deselect : Icons.select_all,
+                  ),
+                ),
+                if (hasRejected)
+                  IconButton(
+                    tooltip: '勾选全部已标废',
+                    onPressed: () => _selectAllRejected(store),
+                    icon: const Icon(Icons.thumb_down_outlined),
+                  ),
+                IconButton(
+                  tooltip: '删除所选',
+                  onPressed: _selectedIds.isEmpty
+                      ? null
+                      : () => _confirmAndDeleteIds(
+                            Set<String>.of(_selectedIds),
+                          ),
+                  icon: Icon(
+                    Icons.delete_outline,
+                    color: _selectedIds.isEmpty ? null : errorColor,
+                  ),
+                ),
+              ]
+            : [
+                IconButton(
+                  tooltip: '观鸟足迹地图',
+                  onPressed: store == null || store.records.isEmpty
+                      ? null
+                      : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => BatchFootprintMapScreen(
+                                records: store.records,
+                                threshold: _threshold,
+                              ),
+                            ),
+                          ),
+                  icon: const Icon(Icons.map_outlined),
+                ),
+                IconButton(
+                  tooltip: '生成观鸟总结海报',
+                  onPressed: store == null || store.records.isEmpty
+                      ? null
+                      : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => BatchSummaryPosterScreen(
+                                records: store.records,
+                                lifeList:
+                                    store.lifeList(threshold: _threshold),
+                                threshold: _threshold,
+                              ),
+                            ),
+                          ),
+                  icon: const Icon(Icons.auto_awesome_outlined),
+                ),
+                IconButton(
+                  tooltip: _regionLabel,
+                  onPressed: busy ? null : _editRegion,
+                  icon: Icon(
+                    _regionMode == RegionFilterMode.off
+                        ? Icons.public
+                        : Icons.travel_explore,
+                  ),
+                ),
+                IconButton(
+                  tooltip: '录音置信度门槛',
+                  onPressed: _editThreshold,
+                  icon: const Icon(Icons.tune),
+                ),
+                IconButton(
+                  tooltip: '导出 CSV',
+                  onPressed: store == null || store.records.isEmpty
+                      ? null
+                      : _exportCsv,
+                  icon: const Icon(Icons.ios_share),
+                ),
+            IconButton(
+              tooltip: '保存标注图',
+              onPressed: store == null ||
+                      annotatedPhotosForExport(store.records).isEmpty
+                  ? null
+                  : _exportAnnotatedPhotos,
+              icon: const Icon(Icons.save_alt),
             ),
-          ),
-          IconButton(
-            tooltip: '录音置信度门槛',
-            onPressed: _editThreshold,
-            icon: const Icon(Icons.tune),
-          ),
-          IconButton(
-            tooltip: '导出 CSV',
-            onPressed: store == null || store.records.isEmpty ? null : _exportCsv,
-            icon: const Icon(Icons.ios_share),
-          ),
-          IconButton(
-            tooltip: '保存标注图',
-            onPressed: store == null ||
-                    annotatedPhotosForExport(store.records).isEmpty
-                ? null
-                : _exportAnnotatedPhotos,
-            icon: const Icon(Icons.save_alt),
-          ),
-          IconButton(
-            tooltip: '清空记录',
-            onPressed: store == null || store.records.isEmpty || busy
-                ? null
-                : () async {
-                    final ok = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: const Text('清空批量记录？'),
-                        content: const Text('只清除本机批量识别存档，不影响录音会话。'),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx, false),
-                            child: const Text('取消'),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(ctx, true),
-                            child: const Text('清空'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (ok == true) {
-                      await store.clear();
-                      setState(() {});
-                    }
-                  },
-            icon: const Icon(Icons.delete_outline),
-          ),
-        ],
+                IconButton(
+                  tooltip: '选择删除',
+                  onPressed: store == null || store.records.isEmpty || busy
+                      ? null
+                      : () => setState(() => _selecting = true),
+                  icon: const Icon(Icons.checklist),
+                ),
+                IconButton(
+                  tooltip: '清空全部记录',
+                  onPressed: store == null || store.records.isEmpty || busy
+                      ? null
+                      : () async {
+                          final ok = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('清空全部批量记录？'),
+                              content:
+                                  const Text('只清除本机批量识别存档，不影响录音会话。'),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(ctx, false),
+                                  child: const Text('取消'),
+                                ),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor:
+                                        Theme.of(ctx).colorScheme.error,
+                                    foregroundColor:
+                                        Theme.of(ctx).colorScheme.onError,
+                                  ),
+                                  onPressed: () => Navigator.pop(ctx, true),
+                                  child: const Text('清空'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (ok == true) {
+                            await store.clear();
+                            _exitSelection();
+                          }
+                        },
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
       ),
-      floatingActionButton: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          FloatingActionButton.extended(
-            heroTag: 'live_camera',
-            onPressed: busy ? null : _openLiveCamera,
-            icon: const Icon(Icons.camera_alt_outlined),
-            label: const Text('实时取景'),
-          ),
-          const SizedBox(height: 10),
-          FloatingActionButton.extended(
-            heroTag: 'batch_pick',
-            onPressed: busy ? null : _pickAndAnalyze,
-            icon: busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.library_add),
-            label: Text(busy ? '识别中…' : '选择照片/录音'),
-          ),
-        ],
-      ),
+      floatingActionButton: _selecting
+          ? null
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                FloatingActionButton.extended(
+                  heroTag: 'live_camera',
+                  onPressed: busy ? null : _openLiveCamera,
+                  icon: const Icon(Icons.camera_alt_outlined),
+                  label: const Text('实时取景'),
+                ),
+                const SizedBox(height: 10),
+                FloatingActionButton.extended(
+                  heroTag: 'batch_pick',
+                  onPressed: busy ? null : _pickAndAnalyze,
+                  icon: busy
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.library_add),
+                  label: Text(busy ? '识别中…' : '选择照片/录音'),
+                ),
+              ],
+            ),
       body: Column(
         children: [
           if (busy || _controller.phase == BatchIdPhase.error)
@@ -558,22 +747,35 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   threshold: _threshold,
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
+                  selectionMode: _selecting,
+                  selectedIds: _selectedIds,
+                  onToggleSelect: _toggleSelected,
+                  onLongPressSelect: _enterSelectionWith,
+                  onDeleteRecord: _deleteSingleRecord,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
-                  emptyHint: '点右下角选择多张照片、录音或视频，或打开实时取景。\n照片走 OSEA 图像模型，录音走 BirdNET，视频声画联合识别。',
+                  emptyHint:
+                      '点右下角选择多张照片、录音或视频，或打开实时取景。\n照片走 OSEA 图像模型，录音走 BirdNET，视频声画联合识别。',
                 ),
                 _BurstCullingTab(
                   records: store?.records ?? const [],
                   threshold: _threshold,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
+                  onDeleteIds: _confirmAndDeleteIds,
+                  onDeleteRecord: _deleteSingleRecord,
                 ),
                 _GroupedList(
                   groups: _speciesGroups(store),
                   threshold: _threshold,
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
+                  selectionMode: _selecting,
+                  selectedIds: _selectedIds,
+                  onToggleSelect: _toggleSelected,
+                  onLongPressSelect: _enterSelectionWith,
+                  onDeleteRecord: _deleteSingleRecord,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -584,6 +786,11 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   threshold: _threshold,
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
+                  selectionMode: _selecting,
+                  selectedIds: _selectedIds,
+                  onToggleSelect: _toggleSelected,
+                  onLongPressSelect: _enterSelectionWith,
+                  onDeleteRecord: _deleteSingleRecord,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -594,10 +801,16 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                 ),
                 _RecordsList(
                   records:
-                      store?.unidentified(_threshold).reversed.toList() ?? const [],
+                      store?.unidentified(_threshold).reversed.toList() ??
+                          const [],
                   threshold: _threshold,
                   initialPriorType: _priorType,
                   initialWeek: _manualWeek,
+                  selectionMode: _selecting,
+                  selectedIds: _selectedIds,
+                  onToggleSelect: _toggleSelected,
+                  onLongPressSelect: _enterSelectionWith,
+                  onDeleteRecord: _deleteSingleRecord,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
@@ -689,6 +902,11 @@ class _RecordsList extends StatelessWidget {
     required this.threshold,
     required this.initialPriorType,
     this.initialWeek,
+    this.selectionMode = false,
+    this.selectedIds = const {},
+    this.onToggleSelect,
+    this.onLongPressSelect,
+    this.onDeleteRecord,
     required this.onReanalyzeWithLocation,
     required this.onToggleFavorite,
     required this.onToggleRejected,
@@ -698,6 +916,11 @@ class _RecordsList extends StatelessWidget {
   final double threshold;
   final GeoPriorType initialPriorType;
   final int? initialWeek;
+  final bool selectionMode;
+  final Set<String> selectedIds;
+  final ValueChanged<String>? onToggleSelect;
+  final ValueChanged<String>? onLongPressSelect;
+  final Future<bool> Function(BatchRecord record)? onDeleteRecord;
   final Future<BatchRecord?> Function(
     BatchRecord record,
     double? lat,
@@ -728,6 +951,15 @@ class _RecordsList extends StatelessWidget {
         threshold: threshold,
         initialPriorType: initialPriorType,
         initialWeek: initialWeek,
+        selectionMode: selectionMode,
+        selected: selectedIds.contains(records[i].id),
+        onToggleSelect: onToggleSelect == null
+            ? null
+            : () => onToggleSelect!(records[i].id),
+        onLongPress: onLongPressSelect == null
+            ? null
+            : () => onLongPressSelect!(records[i].id),
+        onDelete: onDeleteRecord,
         onReanalyzeWithLocation: onReanalyzeWithLocation,
         onToggleFavorite: onToggleFavorite,
         onToggleRejected: onToggleRejected,
@@ -743,12 +975,16 @@ class _BurstCullingTab extends StatefulWidget {
     required this.threshold,
     required this.onToggleFavorite,
     required this.onToggleRejected,
+    this.onDeleteIds,
+    this.onDeleteRecord,
   });
 
   final List<BatchRecord> records;
   final double threshold;
   final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
+  final Future<void> Function(Set<String> ids)? onDeleteIds;
+  final Future<bool> Function(BatchRecord record)? onDeleteRecord;
 
   @override
   State<_BurstCullingTab> createState() => _BurstCullingTabState();
@@ -771,6 +1007,11 @@ class _BurstCullingTabState extends State<_BurstCullingTab> {
         ),
       );
     }
+    final rejectedIds = <String>{
+      for (final g in groups)
+        for (final r in g.records)
+          if (r.isRejected) r.id,
+    };
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 150),
       children: [
@@ -779,6 +1020,21 @@ class _BurstCullingTabState extends State<_BurstCullingTab> {
           value: _hideRejected,
           onChanged: (v) => setState(() => _hideRejected = v),
         ),
+        if (rejectedIds.isNotEmpty && widget.onDeleteIds != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(context).colorScheme.error,
+                ),
+                onPressed: () => widget.onDeleteIds!(rejectedIds),
+                icon: const Icon(Icons.delete_outline, size: 18),
+                label: Text('删除全部已标废 (${rejectedIds.length})'),
+              ),
+            ),
+          ),
         for (final g in groups)
           Card(
             child: Padding(
@@ -851,10 +1107,11 @@ class _BurstCullingTabState extends State<_BurstCullingTab> {
                               onPressed: () => widget.onToggleFavorite(r),
                             ),
                             IconButton(
+                              tooltip: r.isRejected ? '恢复' : '标废',
                               icon: Icon(
                                 r.isRejected
-                                    ? Icons.delete_forever
-                                    : Icons.delete_outline,
+                                    ? Icons.thumb_down
+                                    : Icons.thumb_down_outlined,
                                 color: r.isRejected ? Colors.redAccent : null,
                                 size: 20,
                               ),
@@ -869,6 +1126,7 @@ class _BurstCullingTabState extends State<_BurstCullingTab> {
                               threshold: widget.threshold,
                               onToggleFavorite: widget.onToggleFavorite,
                               onToggleRejected: widget.onToggleRejected,
+                              onDelete: widget.onDeleteRecord,
                               compareCandidates: g.records,
                             ),
                           ),
@@ -890,6 +1148,11 @@ class _GroupedList extends StatelessWidget {
     required this.threshold,
     required this.initialPriorType,
     this.initialWeek,
+    this.selectionMode = false,
+    this.selectedIds = const {},
+    this.onToggleSelect,
+    this.onLongPressSelect,
+    this.onDeleteRecord,
     required this.onReanalyzeWithLocation,
     required this.onToggleFavorite,
     required this.onToggleRejected,
@@ -899,6 +1162,11 @@ class _GroupedList extends StatelessWidget {
   final double threshold;
   final GeoPriorType initialPriorType;
   final int? initialWeek;
+  final bool selectionMode;
+  final Set<String> selectedIds;
+  final ValueChanged<String>? onToggleSelect;
+  final ValueChanged<String>? onLongPressSelect;
+  final Future<bool> Function(BatchRecord record)? onDeleteRecord;
   final Future<BatchRecord?> Function(
     BatchRecord record,
     double? lat,
@@ -931,6 +1199,15 @@ class _GroupedList extends StatelessWidget {
                       threshold: threshold,
                       initialPriorType: initialPriorType,
                       initialWeek: initialWeek,
+                      selectionMode: selectionMode,
+                      selected: selectedIds.contains(r.id),
+                      onToggleSelect: onToggleSelect == null
+                          ? null
+                          : () => onToggleSelect!(r.id),
+                      onLongPress: onLongPressSelect == null
+                          ? null
+                          : () => onLongPressSelect!(r.id),
+                      onDelete: onDeleteRecord,
                       onReanalyzeWithLocation: onReanalyzeWithLocation,
                       onToggleFavorite: onToggleFavorite,
                       onToggleRejected: onToggleRejected,
@@ -984,6 +1261,11 @@ class RecordTile extends ConsumerWidget {
     this.onReanalyzeWithLocation,
     this.onToggleFavorite,
     this.onToggleRejected,
+    this.onDelete,
+    this.selectionMode = false,
+    this.selected = false,
+    this.onToggleSelect,
+    this.onLongPress,
     this.compareCandidates = const [],
   });
   final BatchRecord record;
@@ -1000,6 +1282,11 @@ class RecordTile extends ConsumerWidget {
   )? onReanalyzeWithLocation;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
+  final Future<bool> Function(BatchRecord record)? onDelete;
+  final bool selectionMode;
+  final bool selected;
+  final VoidCallback? onToggleSelect;
+  final VoidCallback? onLongPress;
   final List<BatchRecord> compareCandidates;
 
   @override
@@ -1020,9 +1307,17 @@ class RecordTile extends ConsumerWidget {
             ? species.map((h) => h.displayName).join('、')
             : (top?.displayName ?? '无结果');
     return Card(
+      color: selectionMode && selected
+          ? theme.colorScheme.primaryContainer.withValues(alpha: 0.35)
+          : null,
       child: ListTile(
-        leading: Icon(kindIcon,
-            color: reason != null ? theme.colorScheme.outline : null),
+        leading: selectionMode
+            ? Checkbox(
+                value: selected,
+                onChanged: (_) => onToggleSelect?.call(),
+              )
+            : Icon(kindIcon,
+                color: reason != null ? theme.colorScheme.outline : null),
         title: Text(
           '$title${record.isFavorite ? ' ★' : ''}${record.isRejected ? ' [废]' : ''}',
         ),
@@ -1052,20 +1347,23 @@ class RecordTile extends ConsumerWidget {
                   style: ref.read(detectionLabelStyleProvider),
                 )
             : null,
-        onTap: () => Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => BatchDetailScreen(
-              record: record,
-              threshold: threshold,
-              initialPriorType: initialPriorType,
-              initialWeek: initialWeek,
-              onReanalyzeWithLocation: onReanalyzeWithLocation,
-              onToggleFavorite: onToggleFavorite,
-              onToggleRejected: onToggleRejected,
-              compareCandidates: compareCandidates,
-            ),
-          ),
-        ),
+        onTap: selectionMode
+            ? onToggleSelect
+            : () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => BatchDetailScreen(
+                      record: record,
+                      threshold: threshold,
+                      initialPriorType: initialPriorType,
+                      initialWeek: initialWeek,
+                      onReanalyzeWithLocation: onReanalyzeWithLocation,
+                      onToggleFavorite: onToggleFavorite,
+                      onToggleRejected: onToggleRejected,
+                      onDelete: onDelete,
+                      compareCandidates: compareCandidates,
+                    ),
+                  ),
+                ),
         trailing: top == null
             ? null
             : Text(

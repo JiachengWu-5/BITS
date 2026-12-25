@@ -789,6 +789,24 @@ class BatchIdController extends ChangeNotifier {
     return updated;
   }
 
+  /// Deletes the records with [ids] from [BatchStore] and [lastRun] without
+  /// touching the user's original photos/audio on disk.
+  Future<int> deleteRecords(Iterable<String> ids) async {
+    final target = ids.toSet();
+    if (target.isEmpty) return 0;
+    await ensureStore();
+    final removed = await store!.removeByIds(target);
+    if (removed > 0) {
+      lastRun.removeWhere((r) => target.contains(r.id));
+      notifyListeners();
+    }
+    return removed;
+  }
+
+  /// Deletes a single record by [id] from [BatchStore] and [lastRun].
+  Future<bool> deleteRecord(String id) async =>
+      (await deleteRecords([id])) > 0;
+
   /// Builds a photo record from an OSEA result (shared by batch and live camera).
   static BatchRecord recordFromImageResult(
     OseaImageResult result, {
