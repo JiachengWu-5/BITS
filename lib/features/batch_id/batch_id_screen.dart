@@ -589,7 +589,21 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
             : null,
         title: _selecting
             ? Text('已选 ${_selectedIds.length} 项')
-            : Text('批量识别 · ' + _regionLabel),
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('批量识别'),
+                  Text(
+                    _regionLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                ],
+              ),
         bottom: TabBar(
           controller: _tabs,
           isScrollable: true,
@@ -634,63 +648,12 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
               ]
             : [
                 IconButton(
-                  tooltip: '观鸟足迹地图',
-                  onPressed: store == null || store.records.isEmpty
-                      ? null
-                      : () => Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => BatchFootprintMapScreen(
-                                records: store.records,
-                                threshold: _threshold,
-                              ),
-                            ),
-                          ),
-                  icon: const Icon(Icons.map_outlined),
-                ),
-                IconButton(
                   tooltip: '视频逐帧标注',
                   onPressed: busy ? null : _openVideoLabeler,
                   icon: const Icon(Icons.movie_filter_outlined),
                 ),
                 IconButton(
-                  tooltip: '生成观鸟总结海报',
-                  onPressed: store == null || store.records.isEmpty
-                      ? null
-                      : () => Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => BatchSummaryPosterScreen(
-                                records: store.records,
-                                lifeList:
-                                    store.lifeList(threshold: _threshold),
-                                threshold: _threshold,
-                              ),
-                            ),
-                          ),
-                  icon: const Icon(Icons.auto_awesome_outlined),
-                ),
-                IconButton(
-                  tooltip: _regionLabel,
-                  onPressed: busy ? null : _editRegion,
-                  icon: Icon(
-                    _regionMode == RegionFilterMode.off
-                        ? Icons.public
-                        : Icons.travel_explore,
-                  ),
-                ),
-                IconButton(
-                  tooltip: '录音置信度门槛',
-                  onPressed: _editThreshold,
-                  icon: const Icon(Icons.tune),
-                ),
-                IconButton(
-                  tooltip: '导出 CSV',
-                  onPressed: store == null || store.records.isEmpty
-                      ? null
-                      : _exportCsv,
-                  icon: const Icon(Icons.ios_share),
-                ),
-            IconButton(
-              tooltip: '保存标注图',
+                  tooltip: '保存标注图',
               onPressed: store == null ||
                       annotatedPhotosForExport(store.records).isEmpty
                   ? null
@@ -704,41 +667,156 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                       : () => setState(() => _selecting = true),
                   icon: const Icon(Icons.checklist),
                 ),
-                IconButton(
-                  tooltip: '清空全部记录',
-                  onPressed: store == null || store.records.isEmpty || busy
-                      ? null
-                      : () async {
-                          final ok = await showDialog<bool>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              title: const Text('清空全部批量记录？'),
-                              content:
-                                  const Text('只清除本机批量识别存档，不影响录音会话。'),
-                              actions: [
-                                TextButton(
-                                  onPressed: () => Navigator.pop(ctx, false),
-                                  child: const Text('取消'),
-                                ),
-                                FilledButton(
-                                  style: FilledButton.styleFrom(
-                                    backgroundColor:
-                                        Theme.of(ctx).colorScheme.error,
-                                    foregroundColor:
-                                        Theme.of(ctx).colorScheme.onError,
-                                  ),
-                                  onPressed: () => Navigator.pop(ctx, true),
-                                  child: const Text('清空'),
-                                ),
-                              ],
+                PopupMenuButton<String>(
+                  tooltip: '更多功能',
+                  icon: const Icon(Icons.more_vert),
+                  onSelected: (action) async {
+                    switch (action) {
+                      case 'footprint':
+                        if (store == null || store.records.isEmpty) return;
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => BatchFootprintMapScreen(
+                              records: store.records,
+                              threshold: _threshold,
                             ),
-                          );
-                          if (ok == true) {
-                            await store.clear();
-                            _exitSelection();
-                          }
-                        },
-                  icon: const Icon(Icons.delete_outline),
+                          ),
+                        );
+                        break;
+                      case 'poster':
+                        if (store == null || store.records.isEmpty) return;
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => BatchSummaryPosterScreen(
+                              records: store.records,
+                              lifeList: store.lifeList(threshold: _threshold),
+                              threshold: _threshold,
+                            ),
+                          ),
+                        );
+                        break;
+                      case 'region':
+                        if (!busy) await _editRegion();
+                        break;
+                      case 'threshold':
+                        await _editThreshold();
+                        break;
+                      case 'export_csv':
+                        if (store != null && store.records.isNotEmpty) {
+                          await _exportCsv();
+                        }
+                        break;
+                      case 'clear_all':
+                        if (store == null || store.records.isEmpty || busy) {
+                          return;
+                        }
+                        final ok = await showDialog<bool>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            title: const Text('清空全部批量记录？'),
+                            content: const Text('只清除本机批量识别存档，不影响录音会话。'),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx, false),
+                                child: const Text('取消'),
+                              ),
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor:
+                                      Theme.of(ctx).colorScheme.error,
+                                  foregroundColor:
+                                      Theme.of(ctx).colorScheme.onError,
+                                ),
+                                onPressed: () => Navigator.pop(ctx, true),
+                                child: const Text('清空'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (ok == true) {
+                          await store.clear();
+                          _exitSelection();
+                        }
+                        break;
+                    }
+                  },
+                  itemBuilder: (_) {
+                    final hasRecords = store != null && store.records.isNotEmpty;
+                    return [
+                      PopupMenuItem(
+                        value: 'footprint',
+                        enabled: hasRecords,
+                        child: const ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.map_outlined),
+                          title: Text('观鸟足迹地图'),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'poster',
+                        enabled: hasRecords,
+                        child: const ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.auto_awesome_outlined),
+                          title: Text('生成观鸟总结海报'),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'region',
+                        enabled: !busy,
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            _regionMode == RegionFilterMode.off
+                                ? Icons.public
+                                : Icons.travel_explore,
+                          ),
+                          title: const Text('地区与时空先验'),
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'threshold',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.tune),
+                          title: Text('录音置信度门槛'),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'export_csv',
+                        enabled: hasRecords,
+                        child: const ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.ios_share),
+                          title: Text('导出 CSV'),
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem(
+                        value: 'clear_all',
+                        enabled: hasRecords && !busy,
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            Icons.delete_outline,
+                            color: hasRecords && !busy ? errorColor : null,
+                          ),
+                          title: Text(
+                            '清空全部记录',
+                            style: TextStyle(
+                              color: hasRecords && !busy ? errorColor : null,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ];
+                  },
                 ),
               ],
       ),

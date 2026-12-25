@@ -405,35 +405,9 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     final q = r.effectiveQualityScore;
     return Scaffold(
       appBar: AppBar(
-        title: Text(r.sourceName),
+        title: Text(r.sourceName, overflow: TextOverflow.ellipsis),
         actions: [
-          if (widget.onToggleFavorite != null)
-            IconButton(
-              tooltip: r.isFavorite ? '取消精选' : '标记精选',
-              onPressed: _toggleFav,
-              icon: Icon(
-                r.isFavorite ? Icons.star : Icons.star_border,
-                color: r.isFavorite ? Colors.amber : null,
-              ),
-            ),
-          if (widget.onToggleRejected != null)
-            IconButton(
-              tooltip: r.isRejected ? '恢复' : '标记废片',
-              onPressed: _toggleRej,
-              icon: Icon(
-                r.isRejected ? Icons.thumb_down : Icons.thumb_down_outlined,
-                color: r.isRejected ? Colors.redAccent : null,
-              ),
-            ),
-          if (widget.onDelete != null)
-            IconButton(
-              tooltip: '删除此记录',
-              onPressed: _confirmDeleteRecord,
-              icon: Icon(
-                Icons.delete_outline,
-                color: Theme.of(context).colorScheme.error,
-              ),
-            ),
+          if (isPhoto) const DetectionLabelStyleToggleButton(),
           if (r.sourcePath.isNotEmpty && file.existsSync())
             IconButton(
               tooltip: '保存到本地',
@@ -446,17 +420,88 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                     )
                   : const Icon(Icons.download_outlined),
             ),
-          if (canPickLocation)
-            IconButton(
-              tooltip: '设置地点/周数重识别',
-              onPressed: _reanalyzing ? null : _pickLocationAndReanalyze,
-              icon: _reanalyzing
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.edit_location_alt_outlined),
+          if (widget.onToggleFavorite != null ||
+              widget.onToggleRejected != null ||
+              canPickLocation ||
+              widget.onDelete != null)
+            PopupMenuButton<String>(
+              tooltip: '更多操作',
+              icon: const Icon(Icons.more_vert),
+              onSelected: (action) async {
+                switch (action) {
+                  case 'favorite':
+                    await _toggleFav();
+                    break;
+                  case 'rejected':
+                    await _toggleRej();
+                    break;
+                  case 'location':
+                    if (!_reanalyzing) await _pickLocationAndReanalyze();
+                    break;
+                  case 'delete':
+                    await _confirmDeleteRecord();
+                    break;
+                }
+              },
+              itemBuilder: (_) {
+                final errorColor = Theme.of(context).colorScheme.error;
+                return [
+                  if (widget.onToggleFavorite != null)
+                    PopupMenuItem(
+                      value: 'favorite',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          r.isFavorite ? Icons.star : Icons.star_border,
+                          color: r.isFavorite ? Colors.amber : null,
+                        ),
+                        title: Text(r.isFavorite ? '取消精选' : '标记精选'),
+                      ),
+                    ),
+                  if (widget.onToggleRejected != null)
+                    PopupMenuItem(
+                      value: 'rejected',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          r.isRejected
+                              ? Icons.thumb_down
+                              : Icons.thumb_down_outlined,
+                          color: r.isRejected ? Colors.redAccent : null,
+                        ),
+                        title: Text(r.isRejected ? '恢复' : '标记废片'),
+                      ),
+                    ),
+                  if (canPickLocation)
+                    PopupMenuItem(
+                      value: 'location',
+                      enabled: !_reanalyzing,
+                      child: const ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.edit_location_alt_outlined),
+                        title: Text('设置地点/周数重识别'),
+                      ),
+                    ),
+                  if (widget.onDelete != null) ...[
+                    const PopupMenuDivider(),
+                    PopupMenuItem(
+                      value: 'delete',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.delete_outline, color: errorColor),
+                        title: Text(
+                          '删除此记录',
+                          style: TextStyle(color: errorColor),
+                        ),
+                      ),
+                    ),
+                  ],
+                ];
+              },
             ),
           if (canExportAnnotatedPhoto(r))
             IconButton(
@@ -470,7 +515,6 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                     )
                   : const Icon(Icons.save_alt),
             ),
-          if (isPhoto) const DetectionLabelStyleToggleButton(),
         ],
       ),
       body: ListView(
@@ -929,23 +973,18 @@ class _FullScreenPhotoViewerState
                 _zoomToBird ? Icons.zoom_out_map : Icons.center_focus_strong,
               ),
             ),
-          if (widget.onToggleFavorite != null)
-            IconButton(
-              tooltip: _favorite ? '取消精选' : '标记精选',
-              onPressed: () async {
-                await widget.onToggleFavorite!();
-                if (mounted) setState(() => _favorite = !_favorite);
-              },
-              icon: Icon(
-                _favorite ? Icons.star : Icons.star_border,
-                color: _favorite ? Colors.amber : null,
-              ),
-            ),
-          if (file.existsSync())
+          if (file.existsSync() || widget.onToggleFavorite != null)
             PopupMenuButton<String>(
-              tooltip: '保存 / 分享',
+              tooltip: '保存 / 更多',
               enabled: !_busy,
-              onSelected: _handleSaveAction,
+              onSelected: (action) async {
+                if (action == 'favorite' && widget.onToggleFavorite != null) {
+                  await widget.onToggleFavorite!();
+                  if (mounted) setState(() => _favorite = !_favorite);
+                  return;
+                }
+                await _handleSaveAction(action);
+              },
               icon: _busy
                   ? const SizedBox(
                       width: 18,
@@ -956,34 +995,51 @@ class _FullScreenPhotoViewerState
                       ),
                     )
                   : const Icon(Icons.download_outlined),
-              itemBuilder: (_) => const [
-                PopupMenuItem(
-                  value: 'save_labeled',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.auto_awesome_outlined),
-                    title: Text('保存带标注图到相册'),
+              itemBuilder: (_) => [
+                if (file.existsSync()) ...const [
+                  PopupMenuItem(
+                    value: 'save_labeled',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.auto_awesome_outlined),
+                      title: Text('保存带标注图到相册'),
+                    ),
                   ),
-                ),
-                PopupMenuItem(
-                  value: 'save_original',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.photo_outlined),
-                    title: Text('保存原图到相册'),
+                  PopupMenuItem(
+                    value: 'save_original',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.photo_outlined),
+                      title: Text('保存原图到相册'),
+                    ),
                   ),
-                ),
-                PopupMenuItem(
-                  value: 'share_labeled',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.share_outlined),
-                    title: Text('分享带标注图'),
+                  PopupMenuItem(
+                    value: 'share_labeled',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.share_outlined),
+                      title: Text('分享带标注图'),
+                    ),
                   ),
-                ),
+                ],
+                if (widget.onToggleFavorite != null) ...[
+                  if (file.existsSync()) const PopupMenuDivider(),
+                  PopupMenuItem(
+                    value: 'favorite',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        _favorite ? Icons.star : Icons.star_border,
+                        color: _favorite ? Colors.amber : null,
+                      ),
+                      title: Text(_favorite ? '取消精选' : '标记精选'),
+                    ),
+                  ),
+                ],
               ],
             ),
         ],
