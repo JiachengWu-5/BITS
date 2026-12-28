@@ -74,7 +74,7 @@ dependencies:
 
   # Map
   flutter_map: ^8.3.0
-  latlong2: ^0.9.1
+  latlong2: ^0.10.1
 
   # Icons
   material_symbols_icons: ^4.2928.1
