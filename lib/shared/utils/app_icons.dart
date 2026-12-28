@@ -207,6 +207,8 @@ abstract final class AppIcons {
   static const IconData verifiedRounded = Symbols.verified_rounded;
   static const IconData vibrationRounded = Symbols.vibration_rounded;
 
+  static const IconData videoLibrary = Symbols.video_library;
+
   /// Visual observation ("seen"). Pairs with [hearing] on manual detections.
   static const IconData visibility = Symbols.visibility;
   static const IconData visibilityOff = Symbols.visibility_off;
@@ -221,6 +223,7 @@ abstract final class AppIcons {
   static const IconData waterDrop = Symbols.water_drop;
   static const IconData wbCloudy = Symbols.wb_cloudy;
   static const IconData wbSunny = Symbols.wb_sunny;
+  static const IconData zoomIn = Symbols.zoom_in;
   static const IconData wbTwilightRounded = Symbols.wb_twilight_rounded;
   static const IconData weatherSnowy = Symbols.weather_snowy;
 }

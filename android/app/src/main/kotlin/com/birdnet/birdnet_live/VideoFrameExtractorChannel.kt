@@ -54,46 +54,32 @@ class VideoFrameExtractorChannel(messenger: BinaryMessenger) {
     ) {
         val videoPath = call.argument<String>("videoPath")
         val outDir = call.argument<String>("outDir")
-        val intervalMs = (call.argument<Number>("intervalMs")?.toLong() ?: 1000L).coerceAtLeast(250L)
-        val maxFrames = (call.argument<Number>("maxFrames")?.toInt() ?: 15).coerceIn(1, 60)
+        val times = call.argument<List<Number>>("timesMs").orEmpty()
+        if (times.isEmpty() || times.size > 15) {
+            result.error("INVALID_ARG", "Expected one page of sample times", null)
+            return
+        }
         if (videoPath.isNullOrBlank() || outDir.isNullOrBlank()) {
             result.error("INVALID_ARG", "Missing 'videoPath' or 'outDir'", null)
             return
         }
         Thread {
             val retriever = MediaMetadataRetriever()
-            val saved = mutableListOf<String>()
+            val saved = mutableListOf<Map<String, Any>>()
             try {
                 val dir = File(outDir)
                 if (!dir.exists()) dir.mkdirs()
                 retriever.setDataSource(videoPath)
-                val durationMs = retriever
-                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull() ?: 0L
-                if (durationMs <= 0L) {
-                    val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    if (frame != null) {
-                        val outFile = File(dir, "frame_000.jpg")
-                        saveBitmap(frame, outFile, maxSide = 1280, quality = 90)
-                        saved.add(outFile.absolutePath)
-                    }
-                } else {
-                    val stepMs = maxOf(intervalMs, (durationMs + maxFrames - 1) / maxFrames)
-                    var idx = 0
-                    var tMs = 0L
-                    while (tMs < durationMs && idx < maxFrames) {
-                        val bmp = retriever.getFrameAtTime(
-                            tMs * 1000L,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        )
-                        if (bmp != null) {
-                            val outFile = File(dir, "frame_%03d.jpg".format(idx))
-                            saveBitmap(bmp, outFile, maxSide = 1280, quality = 90)
-                            saved.add(outFile.absolutePath)
-                            idx++
-                        }
-                        tMs += stepMs
-                    }
+                // Use the closest decoded frame instead of snapping all samples
+                // in a long GOP to one keyframe. These are requested times.
+                for ((index, value) in times.withIndex()) {
+                    val timeUs = value.toLong().coerceAtLeast(0L) * 1000L
+                    val bitmap = retriever.getFrameAtTime(
+                        timeUs, MediaMetadataRetriever.OPTION_CLOSEST,
+                    ) ?: continue
+                    val output = File(dir, "frame_%03d.jpg".format(index))
+                    saveBitmap(bitmap, output, maxSide = 1280, quality = 90)
+                    saved.add(mapOf("path" to output.absolutePath, "timeUs" to timeUs))
                 }
                 main.post { result.success(saved) }
             } catch (e: Throwable) {

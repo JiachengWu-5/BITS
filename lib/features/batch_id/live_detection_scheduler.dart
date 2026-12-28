@@ -34,6 +34,20 @@ class _CachedBox {
   final int reuseCount;
 }
 
+/// The preview stays active even when automatic analysis is suspended.
+enum CameraPowerState {
+  normal(0),
+  reduced(500),
+  hot(1000),
+  paused(0);
+
+  const CameraPowerState(this.minStartIntervalMs);
+  final int minStartIntervalMs;
+
+  bool get allowExtras => this == normal;
+  bool get canAnalyze => this != paused;
+}
+
 /// Adaptive thermal/power scheduler for live camera bird marking.
 ///
 /// Combines three mechanisms to keep CPU usage, heat, and battery drain low
@@ -56,8 +70,8 @@ class LiveDetectionScheduler {
   /// Relaxed interval (~2.2 FPS) for static scenes with no recent detections.
   static const int idleIntervalMs = 450;
 
-  /// Upper cap on adaptive interval.
-  static const int maxIntervalMs = 600;
+  /// Upper cap on additional idle time after a very slow frame.
+  static const int maxCooldownMs = 600;
 
   /// Consecutive full-image misses before entering relaxed idle polling.
   static const int idleAfterMisses = 6;
@@ -101,11 +115,13 @@ class LiveDetectionScheduler {
   int get consecutiveMisses => _consecutiveMisses;
   DetectionCascade? get stickyStage => _stickyStage;
 
-  /// Computes the minimum delay before starting the next frame.
+  /// Start-to-start interval. A frame that took longer than the target
+  /// interval still needs a recovery period after its last inference.
   Duration nextMinInterval({
     required double lastFrameMs,
     required bool motionDetected,
     bool stableLocked = false,
+    CameraPowerState power = CameraPowerState.normal,
   }) {
     final isIdle =
         !motionDetected &&
@@ -116,10 +132,13 @@ class LiveDetectionScheduler {
     final targetMs = isIdle
         ? idleIntervalMs
         : (isStableLocked ? stableLockedIntervalMs : baseIntervalMs);
-    final cooldownMs = (lastFrameMs * cooldownDutyFactor).round();
-    final effectiveMs = math.max(targetMs, cooldownMs).clamp(
-      baseIntervalMs,
-      maxIntervalMs,
+    final cooldownMs = math.min(
+      (lastFrameMs * cooldownDutyFactor).ceil(),
+      maxCooldownMs,
+    );
+    final effectiveMs = math.max(
+      math.max(targetMs, power.minStartIntervalMs),
+      lastFrameMs.ceil() + cooldownMs,
     );
     return Duration(milliseconds: effectiveMs);
   }
@@ -183,7 +202,7 @@ class LiveDetectionScheduler {
   /// (with their fresh box coordinates) and boxes that need fresh CNN
   /// classification.
   ({List<BatchDetection> reused, List<DetBox> toClassify})
-      partitionForClassification(List<DetBox> boxes) {
+  partitionForClassification(List<DetBox> boxes) {
     final reused = <BatchDetection>[];
     final toClassify = <DetBox>[];
     final usedCache = List<bool>.filled(_cache.length, false);
@@ -350,10 +369,7 @@ class LiveDetectionScheduler {
             conf: existing.conf + h.confidence * invAlpha,
           );
         } else {
-          bySpecies[h.scientificName] = (
-            hit: h,
-            conf: h.confidence * invAlpha,
-          );
+          bySpecies[h.scientificName] = (hit: h, conf: h.confidence * invAlpha);
         }
       }
 

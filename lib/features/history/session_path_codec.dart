@@ -172,5 +172,8 @@ String _joinDocuments(String documentsPath, String relativePath) {
   final parts = _normalizePath(relativePath)
       .split('/')
       .where((part) => part.isNotEmpty);
-  return p.joinAll([documentsPath, ...parts]);
+  // Preserve the supplied Documents root's syntax when reviewing an export
+  // from another platform (including iOS paths opened on Windows).
+  final style = documentsPath.startsWith('/') ? p.posix : p.windows;
+  return style.joinAll([documentsPath, ...parts]);
 }

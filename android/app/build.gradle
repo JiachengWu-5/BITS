@@ -172,9 +172,9 @@ dependencies {
     implementation 'de.sciss:jump3r:1.0.5'
 }
 
-// ── Strip *.onnx from base module assets when building the App Bundle ──
+// ── Strip only the models delivered by the install-time asset pack ──
 //
-// The asset pack ships the .onnx files for AAB builds. If we left them
+// The asset pack ships the top-level BirdNET models. If we left them
 // in `flutter_assets` as well, the base module would still be ~218 MB
 // compressed and Google Play would reject the upload (>200 MB limit).
 //
@@ -207,7 +207,9 @@ afterEvaluate {
             }
             def removed = 0
             def freedBytes = 0L
-            fileTree(dir: root, include: '**/*.onnx').each { f ->
+            // Match models_pack:syncOnnxModels exactly. Live Camera loads the
+            // nested OSEA models from the Flutter asset bundle on both paths.
+            fileTree(dir: root, include: '**/flutter_assets/assets/models/*.onnx').each { f ->
                 freedBytes += f.length()
                 if (f.delete()) removed++
             }

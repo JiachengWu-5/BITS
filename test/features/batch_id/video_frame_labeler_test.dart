@@ -113,6 +113,7 @@ void main() {
       ];
       final agg = VideoLabelHelper.aggregateVideoHits(samples);
       expect(agg.topHits.length, 2);
+      expect(agg.topHits.first.seenAtMs, 100);
       expect(agg.topHits[0].scientificName, 'Pycnonotus jocosus');
       expect(agg.topHits[0].confidence, 0.94);
       expect(agg.topHits[1].scientificName, 'Zosterops simplex');

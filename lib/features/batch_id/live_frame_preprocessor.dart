@@ -50,7 +50,12 @@ class PreprocessedFrame {
     required this.upright,
     required this.det,
     required this.lumaGrid,
+    this.detail,
   });
+
+  /// Full detail on an explicit tap, or a bounded native patch while following
+  /// a small bird. Never retained by the rewind buffer.
+  final RgbBuffer? detail;
 
   /// Full-resolution upright packed RGB frame (for classification crops and
   /// tiled fallback detection).
@@ -70,7 +75,11 @@ class PreprocessedFrame {
 /// - 3-plane YUV420 (Android planar I420 and semi-planar NV21/NV12)
 /// - 2-plane NV12 (iOS `ImageFormatGroup.yuv420`, interleaved U,V in plane 1)
 /// - 1-plane grayscale fallback
-PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
+PreprocessedFrame preprocessYuvFrame(
+  YuvFrameInput input, {
+  bool keepDetail = false,
+  RgbTile? region,
+}) {
   final srcW = input.width;
   final srcH = input.height;
   final rot = ((input.rotation % 360) + 360) % 360;
@@ -78,22 +87,111 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
   final dstW = swap ? srcH : srcW;
   final dstH = swap ? srcW : srcH;
 
+  // An unexpected 4K stream must not be sent back across isolates at full
+  // size. At most one additional 1080p buffer is in flight per selection.
+  final detail =
+      keepDetail &&
+      srcW * srcH <= 1920 * 1080 &&
+      input.uprightMaxSide > 0 &&
+      math.max(srcW, srcH) > input.uprightMaxSide;
+  if (region != null &&
+      (region.x < 0 ||
+          region.y < 0 ||
+          region.side < 1 ||
+          region.x + region.side > dstW ||
+          region.y + region.side > dstH)) {
+    throw ArgumentError.value(region, 'region');
+  }
+  if ((!detail || region != null) &&
+      input.planes.length >= 2 &&
+      srcW.isEven &&
+      srcH.isEven &&
+      srcW >= 4 &&
+      srcH >= 4 &&
+      math.max(srcW, srcH) == input.uprightMaxSide * 2) {
+    // A 1080p camera normally takes this path. Avoid a full-size RGB
+    // intermediate while retaining exactly the original bilinear samples.
+    return _finishFrame(
+      _halfRgb(input, rot),
+      input.detMaxSide,
+      _extractLumaGrid(input.planes.first, srcW, srcH, input.bytesPerRow.first),
+      detail: detail ? _decodeRgb(input, rot, region: region) : null,
+    );
+  }
+
+  final lumaGrid = _extractLumaGrid(
+    input.planes.first,
+    srcW,
+    srcH,
+    input.bytesPerRow.first,
+  );
+  final uprightFull = _decodeRgb(input, rot);
+  final fullLongest = math.max(dstW, dstH);
+  final RgbBuffer upright;
+  if (input.uprightMaxSide > 0 && fullLongest > input.uprightMaxSide) {
+    final uScale = input.uprightMaxSide / fullLongest;
+    final uW = math.max(1, (dstW * uScale).round());
+    final uH = math.max(1, (dstH * uScale).round());
+    upright = resizeRgbBilinear(uprightFull, uW, uH);
+  } else {
+    upright = uprightFull;
+  }
+  RgbBuffer? native;
+  if (detail) {
+    native = region == null
+        ? uprightFull
+        : cropTileAndResize(
+            uprightFull,
+            x0: region.x,
+            y0: region.y,
+            tileW: region.side,
+            tileH: region.side,
+            maxSide: region.side,
+          );
+  }
+  return _finishFrame(upright, input.detMaxSide, lumaGrid, detail: native);
+}
+
+/// Limit work to the requested sensor rectangle on the fused 1080p path.
+/// Chroma is addressed in sensor coordinates, even for odd patch origins.
+RgbBuffer _decodeRgb(YuvFrameInput input, int rot, {RgbTile? region}) {
+  final srcW = region?.side ?? input.width;
+  final srcH = region?.side ?? input.height;
+  final (firstX, firstY) = region == null
+      ? (0, 0)
+      : switch (rot) {
+          90 => (region.y, input.height - region.x - srcH),
+          180 => (
+            input.width - region.x - srcW,
+            input.height - region.y - srcH,
+          ),
+          270 => (input.width - region.y - srcW, region.x),
+          _ => (region.x, region.y),
+        };
+  final swap = rot == 90 || rot == 270;
+  final dstW = swap ? srcH : srcW;
+  final dstH = swap ? srcW : srcH;
   final uprightBytes = Uint8List(dstW * dstH * 3);
   final dstRowStride = dstW * 3;
   final yBytes = input.planes[0];
   final yRow = input.bytesPerRow[0];
   final yLen = yBytes.length;
 
-  final lumaGrid = _extractLumaGrid(yBytes, srcW, srcH, yRow);
-
   if (input.planes.length < 2) {
     // Grayscale fallback.
-    for (var sy = 0; sy < srcH; sy++) {
+    for (var sy = firstY; sy < firstY + srcH; sy++) {
       final yRowOff = sy * yRow;
-      for (var sx = 0; sx < srcW; sx++) {
+      for (var sx = firstX; sx < firstX + srcW; sx++) {
         final yi = yRowOff + sx;
         final v = yi < yLen ? yBytes[yi] : 0;
-        final dOff = _rotatedOffset(sx, sy, srcW, srcH, rot, dstRowStride);
+        final dOff = _rotatedOffset(
+          sx - firstX,
+          sy - firstY,
+          srcW,
+          srcH,
+          rot,
+          dstRowStride,
+        );
         uprightBytes[dOff] = v;
         uprightBytes[dOff + 1] = v;
         uprightBytes[dOff + 2] = v;
@@ -104,7 +202,9 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
     final Uint8List uBytes = input.planes[1];
     final Uint8List vBytes = isTwoPlaneNv12 ? input.planes[1] : input.planes[2];
     final int uRow = input.bytesPerRow[1];
-    final int uPix = isTwoPlaneNv12 ? (input.bytesPerPixel[1] > 0 ? input.bytesPerPixel[1] : 2) : input.bytesPerPixel[1];
+    final int uPix = isTwoPlaneNv12
+        ? (input.bytesPerPixel[1] > 0 ? input.bytesPerPixel[1] : 2)
+        : input.bytesPerPixel[1];
     final int vRow = isTwoPlaneNv12 ? uRow : input.bytesPerRow[2];
     final int vPix = isTwoPlaneNv12 ? uPix : input.bytesPerPixel[2];
     final int uBase = 0;
@@ -112,13 +212,13 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
     final int uLen = uBytes.length;
     final int vLen = vBytes.length;
 
-    for (var sy = 0; sy < srcH; sy++) {
+    for (var sy = firstY; sy < firstY + srcH; sy++) {
       final yRowOff = sy * yRow;
       final uvY = sy >> 1;
       final uRowOff = uvY * uRow + uBase;
       final vRowOff = uvY * vRow + vBase;
 
-      for (var sx = 0; sx < srcW; sx++) {
+      for (var sx = firstX; sx < firstX + srcW; sx++) {
         final uvX = sx >> 1;
         final yi = yRowOff + sx;
         final ui = uRowOff + uvX * uPix;
@@ -150,7 +250,14 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
           b = 255;
         }
 
-        final dOff = _rotatedOffset(sx, sy, srcW, srcH, rot, dstRowStride);
+        final dOff = _rotatedOffset(
+          sx - firstX,
+          sy - firstY,
+          srcW,
+          srcH,
+          rot,
+          dstRowStride,
+        );
         uprightBytes[dOff] = r;
         uprightBytes[dOff + 1] = g;
         uprightBytes[dOff + 2] = b;
@@ -158,21 +265,19 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
     }
   }
 
-  final uprightFull = RgbBuffer(bytes: uprightBytes, width: dstW, height: dstH);
-  final fullLongest = math.max(dstW, dstH);
-  final RgbBuffer upright;
-  if (input.uprightMaxSide > 0 && fullLongest > input.uprightMaxSide) {
-    final uScale = input.uprightMaxSide / fullLongest;
-    final uW = math.max(1, (dstW * uScale).round());
-    final uH = math.max(1, (dstH * uScale).round());
-    upright = resizeRgbBilinear(uprightFull, uW, uH);
-  } else {
-    upright = uprightFull;
-  }
+  return RgbBuffer(bytes: uprightBytes, width: dstW, height: dstH);
+}
+
+PreprocessedFrame _finishFrame(
+  RgbBuffer upright,
+  int detMaxSide,
+  Uint8List lumaGrid, {
+  RgbBuffer? detail,
+}) {
   final longest = math.max(upright.width, upright.height);
   final RgbBuffer det;
-  if (input.detMaxSide > 0 && longest > input.detMaxSide) {
-    final scale = input.detMaxSide / longest;
+  if (detMaxSide > 0 && longest > detMaxSide) {
+    final scale = detMaxSide / longest;
     final detW = math.max(1, (upright.width * scale).round());
     final detH = math.max(1, (upright.height * scale).round());
     det = resizeRgbBilinear(upright, detW, detH);
@@ -184,7 +289,92 @@ PreprocessedFrame preprocessYuvFrame(YuvFrameInput input) {
     upright: upright,
     det: det,
     lumaGrid: lumaGrid,
+    detail: detail,
   );
+}
+
+// In a 2:1 endpoint-aligned resize, each destination pixel interpolates
+// one 2x2 source block. All four Y values share one U and V. Compute the
+// same fixed-point weights as resizeRgbBilinear, accounting for flipped axes.
+Uint16List _halfWeights(int count, bool reversed) {
+  final weights = Uint16List(count);
+  final scale = (2 * count - 1) / (count - 1);
+  for (var i = 0; i < count; i++) {
+    final position = i * scale;
+    final value = (256 * (position - 2 * i) + 0.5).floor().clamp(0, 256);
+    weights[reversed ? count - 1 - i : i] = reversed ? 256 - value : value;
+  }
+  return weights;
+}
+
+@pragma('vm:prefer-inline')
+int _halfChannel(int y0, int y1, int y2, int y3, int chroma, int wx, int wy) {
+  // Clamp before interpolation. Averaging Y first changes saturated colors.
+  final a = ((y0 + chroma) >> 8).clamp(0, 255);
+  final b = ((y1 + chroma) >> 8).clamp(0, 255);
+  final c = ((y2 + chroma) >> 8).clamp(0, 255);
+  final d = ((y3 + chroma) >> 8).clamp(0, 255);
+  final top = a * (256 - wx) + b * wx;
+  final bottom = c * (256 - wx) + d * wx;
+  return (top * (256 - wy) + bottom * wy + 32768) >> 16;
+}
+
+RgbBuffer _halfRgb(YuvFrameInput input, int rotation) {
+  final width = input.width ~/ 2;
+  final height = input.height ~/ 2;
+  final swap = rotation == 90 || rotation == 270;
+  final outWidth = swap ? height : width;
+  final out = Uint8List(width * height * 3);
+  final wx = _halfWeights(width, rotation == 180 || rotation == 270);
+  final wy = _halfWeights(height, rotation == 90 || rotation == 180);
+  final nv12 = input.planes.length == 2;
+  final y = input.planes.first;
+  final u = input.planes[1];
+  final v = input.planes.last;
+  final yRow = input.bytesPerRow.first;
+  final uRow = input.bytesPerRow[1];
+  final vRow = input.bytesPerRow.last;
+  final uStep = nv12 && input.bytesPerPixel[1] <= 0
+      ? 2
+      : input.bytesPerPixel[1];
+  final vStep = nv12 ? uStep : input.bytesPerPixel[2];
+  for (var row = 0; row < height; ++row) {
+    final baseY = row * 2 * yRow;
+    final baseU = row * uRow;
+    final baseV = row * vRow + (nv12 ? 1 : 0);
+    for (var col = 0; col < width; ++col) {
+      final p = baseY + 2 * col;
+      final ui = baseU + col * uStep;
+      final vi = baseV + col * vStep;
+      final du = ui < u.length ? u[ui] - 128 : 0;
+      final dv = vi < v.length ? v[vi] - 128 : 0;
+      final a = 298 * ((p < y.length ? y[p] : 16) - 16) + 128;
+      final b = 298 * ((p + 1 < y.length ? y[p + 1] : 16) - 16) + 128;
+      final c = 298 * ((p + yRow < y.length ? y[p + yRow] : 16) - 16) + 128;
+      final d =
+          298 * ((p + yRow + 1 < y.length ? y[p + yRow + 1] : 16) - 16) + 128;
+      final offset = _rotatedOffset(
+        col,
+        row,
+        width,
+        height,
+        rotation,
+        outWidth * 3,
+      );
+      out[offset] = _halfChannel(a, b, c, d, 409 * dv, wx[col], wy[row]);
+      out[offset + 1] = _halfChannel(
+        a,
+        b,
+        c,
+        d,
+        -100 * du - 208 * dv,
+        wx[col],
+        wy[row],
+      );
+      out[offset + 2] = _halfChannel(a, b, c, d, 516 * du, wx[col], wy[row]);
+    }
+  }
+  return RgbBuffer(bytes: out, width: outWidth, height: swap ? width : height);
 }
 
 int _rotatedOffset(
@@ -258,10 +448,19 @@ void _preprocessWorkerEntry(SendPort mainPort) {
         bytesPerRow: (message['bytesPerRow'] as List<Object?>).cast<int>(),
         bytesPerPixel: (message['bytesPerPixel'] as List<Object?>).cast<int>(),
       );
-      final result = preprocessYuvFrame(input);
+      final result = preprocessYuvFrame(
+        input,
+        keepDetail: message['keepDetail'] == true,
+        region: message['region'] as RgbTile?,
+      );
       final sameDet = identical(result.det.bytes, result.upright.bytes);
       mainPort.send(<String, Object?>{
         'id': id,
+        if (result.detail case final detail?) ...{
+          'detail': TransferableTypedData.fromList([detail.bytes]),
+          'detailW': detail.width,
+          'detailH': detail.height,
+        },
         'uprightW': result.upright.width,
         'uprightH': result.upright.height,
         'upright': TransferableTypedData.fromList([result.upright.bytes]),
@@ -274,10 +473,7 @@ void _preprocessWorkerEntry(SendPort mainPort) {
         'lumaGrid': TransferableTypedData.fromList([result.lumaGrid]),
       });
     } catch (e) {
-      mainPort.send(<String, Object?>{
-        'id': id,
-        'error': e.toString(),
-      });
+      mainPort.send(<String, Object?>{'id': id, 'error': e.toString()});
     }
   });
 }
@@ -320,8 +516,9 @@ class LiveFramePreprocessor {
         pending.completeError(StateError(message['error'] as String));
         return;
       }
-      final uprightBytes =
-          (message['upright'] as TransferableTypedData).materialize().asUint8List();
+      final uprightBytes = (message['upright'] as TransferableTypedData)
+          .materialize()
+          .asUint8List();
       final upright = RgbBuffer(
         bytes: uprightBytes,
         width: message['uprightW'] as int,
@@ -337,15 +534,31 @@ class LiveFramePreprocessor {
               width: message['detW'] as int,
               height: message['detH'] as int,
             );
-      final lumaGrid =
-          (message['lumaGrid'] as TransferableTypedData).materialize().asUint8List();
+      final lumaGrid = (message['lumaGrid'] as TransferableTypedData)
+          .materialize()
+          .asUint8List();
+      final rawDetail = message['detail'] as TransferableTypedData?;
       pending.complete(
-        PreprocessedFrame(upright: upright, det: det, lumaGrid: lumaGrid),
+        PreprocessedFrame(
+          upright: upright,
+          det: det,
+          lumaGrid: lumaGrid,
+          detail: rawDetail == null
+              ? null
+              : RgbBuffer(
+                  bytes: rawDetail.materialize().asUint8List(),
+                  width: message['detailW'] as int,
+                  height: message['detailH'] as int,
+                ),
+        ),
       );
     });
 
     try {
-      final isolate = await Isolate.spawn(_preprocessWorkerEntry, port.sendPort);
+      final isolate = await Isolate.spawn(
+        _preprocessWorkerEntry,
+        port.sendPort,
+      );
       if (_disposed) {
         isolate.kill(priority: Isolate.immediate);
         port.close();
@@ -372,6 +585,8 @@ class LiveFramePreprocessor {
     required int rotation,
     int detMaxSide = 320,
     int uprightMaxSide = 960,
+    bool keepDetail = false,
+    RgbTile? region,
   }) async {
     if (_disposed || frame.planes.isEmpty) return null;
     await _ensureStarted();
@@ -386,7 +601,9 @@ class LiveFramePreprocessor {
       for (final p in frame.planes) TransferableTypedData.fromList([p.bytes]),
     ];
     final rowStrides = <int>[for (final p in frame.planes) p.bytesPerRow];
-    final pixelStrides = <int>[for (final p in frame.planes) p.bytesPerPixel ?? 1];
+    final pixelStrides = <int>[
+      for (final p in frame.planes) p.bytesPerPixel ?? 1,
+    ];
 
     worker.send(<String, Object?>{
       'id': id,
@@ -395,6 +612,8 @@ class LiveFramePreprocessor {
       'rotation': rotation,
       'detMaxSide': detMaxSide,
       'uprightMaxSide': uprightMaxSide,
+      'keepDetail': keepDetail,
+      'region': region,
       'planes': transferablePlanes,
       'bytesPerRow': rowStrides,
       'bytesPerPixel': pixelStrides,

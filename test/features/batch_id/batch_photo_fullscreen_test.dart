@@ -5,6 +5,11 @@ import 'package:birdnet_live/features/batch_id/annotated_photo_fullscreen.dart';
 import 'package:birdnet_live/features/batch_id/batch_detail_screen.dart';
 import 'package:birdnet_live/features/batch_id/batch_id_screen.dart';
 import 'package:birdnet_live/features/batch_id/batch_record.dart';
+import 'package:birdnet_live/features/batch_id/live_camera_screen.dart';
+import 'package:birdnet_live/features/batch_id/live_rewind.dart';
+import 'package:birdnet_live/features/batch_id/rgb_image_ops.dart';
+import 'package:birdnet_live/l10n/app_localizations.dart';
+import 'package:birdnet_live/shared/widgets/in_app_video_player.dart';
 import 'package:birdnet_live/shared/providers/app_providers.dart';
 import 'package:birdnet_live/shared/providers/detection_label_style_provider.dart';
 import 'package:birdnet_live/shared/widgets/detection_label_style_toggle.dart';
@@ -66,7 +71,11 @@ Future<SharedPreferences> _prefs({String? labelStyle}) async {
 Widget _app({required SharedPreferences prefs, required Widget home}) {
   return ProviderScope(
     overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
-    child: MaterialApp(home: home),
+    child: MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: home,
+    ),
   );
 }
 
@@ -107,6 +116,209 @@ Future<void> _pumpDetail(
 }
 
 void main() {
+  test('review starts at the evidence with room to see the final frame', () {
+    const length = Duration(minutes: 1);
+    const audio = Duration(milliseconds: 46700);
+    final start = NativeVideoPlayerController.reviewStart;
+    expect(start(audio, length), audio);
+    expect(start(const Duration(milliseconds: 59897), length),
+        const Duration(seconds: 59));
+    expect(start(length, const Duration(milliseconds: 600)), Duration.zero);
+    expect(start(const Duration(milliseconds: -5), length), Duration.zero);
+  });
+
+  testWidgets('video evidence opens the original clip at the right time', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('bits-evidence-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/sample.mp4')..writeAsBytesSync([0]);
+    const sound = BatchSpeciesHit(
+      scientificName: 'Pycnonotus sinensis',
+      commonNameEn: 'Bulbul',
+      commonNameZh: '白头鹎',
+      confidence: 0.94,
+      heardAtMs: 52300,
+    );
+    final record = BatchRecord(
+      id: 'clip',
+      sourcePath: file.path,
+      sourceName: 'sample.mp4',
+      analyzedAt: DateTime.utc(2026),
+      kind: BatchMediaKind.video,
+      birdDetected: true,
+      topHits: [_box().bestHit!.seenAt(3400), sound],
+    );
+    tester.view.physicalSize = const Size(480, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      _app(
+        prefs: await _prefs(),
+        home: BatchDetailScreen(record: record, threshold: 0.5),
+      ),
+    );
+    await tester.pump();
+    expect(find.textContaining('Visual candidate'), findsOneWidget);
+    expect(find.text('Seen'), findsOneWidget);
+    expect(find.text('Heard'), findsOneWidget);
+    expect(find.text('00:03.4'), findsOneWidget);
+    final link = find.text('00:52.3');
+    await tester.ensureVisible(link);
+    await tester.pumpAndSettle();
+    await tester.tap(link);
+    await tester.pumpAndSettle();
+    expect(find.byType(FullScreenVideoPlayerScreen), findsOneWidget);
+    final screen = tester.widget<FullScreenVideoPlayerScreen>(
+      find.byType(FullScreenVideoPlayerScreen),
+    );
+    expect(screen.videoPath, file.path);
+    expect(screen.initialPosition, const Duration(milliseconds: 52300));
+    final player = tester.widget<InlineVideoPlayer>(
+      find.byType(InlineVideoPlayer),
+    );
+    expect(player.initialPosition, screen.initialPosition);
+    expect(player.autoPlay, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final side in [true, false]) {
+    testWidgets(
+      'live controls remain reachable with large text, side = $side',
+      (tester) async {
+        var actions = 0;
+        final review = prepareRewind([
+          RewindFrame(
+            rgb: RgbBuffer(
+              width: 32,
+              height: 24,
+              bytes: Uint8List(32 * 24 * 3),
+            ),
+            time: Duration.zero,
+            capturedAt: DateTime.utc(2026),
+          ),
+        ]);
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+              child: Scaffold(
+                body: Center(
+                  child: SizedBox(
+                    width: side ? 128 : 320,
+                    child: LiveCameraReadout(
+                      sidePanel: side,
+                      maxHeight: 94,
+                      tracking: true,
+                      thumbnail: review.previews.first,
+                      status: 'Tracking the selected bird',
+                      summary: 'First species 65% / Second species 25% / Third species 10%',
+                      stats: '120 ms',
+                      onDetails: null,
+                      onAction: () => actions++,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(IconButton));
+        expect(actions, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('manual-only album entry shows no invented model confidence', (
+    tester,
+  ) async {
+    final record = BatchRecord(
+      id: 'manual',
+      sourcePath: '',
+      sourceName: 'example.jpg',
+      analyzedAt: DateTime.utc(2026),
+      kind: BatchMediaKind.photo,
+      birdDetected: false,
+      photoConfirmed: true,
+      topHits: const [
+        BatchSpeciesHit(
+          scientificName: 'Pycnonotus sinensis',
+          commonNameEn: 'Bulbul',
+          commonNameZh: '',
+          confidence: 1,
+          isManual: true,
+        ),
+      ],
+    );
+    await _pumpDetail(tester, record: record);
+    await tester.drag(find.byType(ListView).first, const Offset(0, -800));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Manual'), findsWidgets);
+    expect(find.textContaining('100.0%'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final size in [const Size(320, 640), const Size(640, 320)]) {
+    testWidgets('review selects an original frame on a $size screen', (
+      tester,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final frames = List.generate(
+        3,
+        (index) => RewindFrame(
+          capturedAt: DateTime.utc(2026, 1, 1, 0, 0, index),
+          time: Duration(seconds: index),
+          rgb: RgbBuffer(width: 32, height: 24, bytes: Uint8List(32 * 24 * 3)),
+          detection: index == 0 ? _box() : null,
+        ),
+      );
+      final review = prepareRewind(frames);
+      int? selected;
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () async {
+                  selected = await showDialog<int>(
+                    context: context,
+                    builder: (_) => RewindPicker(
+                      review: review,
+                      frames: frames,
+                      now: const Duration(seconds: 3),
+                    ),
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Suggested frame'), findsOneWidget);
+      await tester.tap(find.text('−2.0 s'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Suggested frame'), findsNothing);
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(selected, 1);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('tapping the detail photo opens the annotated image fullscreen', (

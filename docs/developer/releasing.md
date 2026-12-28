@@ -159,6 +159,12 @@ only release builds are shrunk by R8.
    - `[InferenceIsolate] model ready` and `[geoModelProvider] geo model ready`
      appear.
 
+Also open Live Camera on each installation. Allow camera and microphone
+access on the test device and verify that the preview and analysis statistics
+update. The two BirdNET models in the install-time asset pack do not cover
+the three OSEA models under `flutter_assets/assets/models/osea/`. These
+nested assets must be present in the base module and the standalone APK.
+
 Never run this on a phone that carries real sessions unless the build is
 signed with the key of the copy installed there; see Device Testing in
 `AGENTS.md`.

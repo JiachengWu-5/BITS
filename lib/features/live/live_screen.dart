@@ -1328,6 +1328,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
         evidence: DetectionEvidence.seen,
         userSpecified: hit.userSpecified,
         photoPath: result.photoPath,
+        capturedAt: result.capturedAt,
       );
       if (rec != null) added.add(rec);
     }

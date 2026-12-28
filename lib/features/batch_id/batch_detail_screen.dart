@@ -8,8 +8,10 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../l10n/app_localizations.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/services/media_save_service.dart';
+import '../../shared/utils/app_icons.dart';
 import '../../shared/widgets/detection_label_style_toggle.dart';
 import '../../shared/widgets/in_app_video_player.dart';
 import 'annotated_photo_export.dart';
@@ -22,7 +24,10 @@ import '../recording/native_audio_decoder.dart';
 import '../recording/native_mp3_encoder.dart';
 import '../recording/wav_writer.dart';
 import 'batch_compare_screen.dart';
+import 'batch_id_controller.dart';
 import 'batch_record.dart';
+import 'photo_review_library.dart';
+import 'batch_scan.dart';
 import 'photo_with_boxes.dart';
 import 'region_distribution.dart';
 import 'video_label_screen.dart';
@@ -39,6 +44,7 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     this.initialPriorType = GeoPriorType.spatiotemporal,
     this.initialWeek,
     this.onReanalyzeWithLocation,
+    this.reviewController,
     this.onToggleFavorite,
     this.onToggleRejected,
     this.onDelete,
@@ -59,6 +65,7 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
     bool clearLocationPrior,
   )?
   onReanalyzeWithLocation;
+  final BatchIdController? reviewController;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
   final Future<bool> Function(BatchRecord record)? onDelete;
@@ -78,6 +85,22 @@ class BatchDetailScreen extends ConsumerStatefulWidget {
 
 class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
   late BatchRecord _record = widget.record;
+  final _inlinePlayer = GlobalKey<InlineVideoPlayerState>();
+
+  Future<void> _playEvidence(int ms) async {
+    await _inlinePlayer.currentState?.pauseForReview();
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FullScreenVideoPlayerScreen(
+          videoPath: _record.sourcePath,
+          title: _record.sourceName,
+          initialPosition: Duration(milliseconds: ms),
+        ),
+      ),
+    );
+  }
+
   bool _reanalyzing = false;
   bool _exporting = false;
 
@@ -388,6 +411,9 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
     final file = File(r.sourcePath);
     final isPhoto = r.kind == BatchMediaKind.photo;
     final isVideo = r.kind == BatchMediaKind.video;
+    final isCandidate = r.hasTimedVideoHits;
+    final canReview = isVideo && r.sourcePath.isNotEmpty && file.existsSync();
+    final l10n = AppLocalizations.of(context);
     final thrPct = (threshold * 100).toStringAsFixed(0);
     final hitPct = hit == null ? '' : (hit.confidence * 100).toStringAsFixed(1);
     final canPickLocation =
@@ -555,6 +581,26 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                       ),
               ),
             ),
+          if (isPhoto && widget.reviewController != null && l10n != null)
+            Card(
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                leading: const Icon(AppIcons.verifiedRounded),
+                title: Text(l10n.reviewTitle),
+                subtitle: Text([
+                  reviewLabel(l10n, r.reviewStatus),
+                  if (r.review?.note.isNotEmpty ?? false) r.review!.note,
+                ].join(' · '), maxLines: 3, overflow: TextOverflow.ellipsis),
+                onTap: () async {
+                  final updated = await openPhotoReview(
+                    context, widget.reviewController!, [r],
+                  );
+                  if (mounted && updated != null) {
+                    setState(() => _record = updated);
+                  }
+                },
+              ),
+            ),
           if (isPhoto && r.sourcePath.isNotEmpty && file.existsSync())
           Padding(
             padding: const EdgeInsets.only(top: 6),
@@ -584,11 +630,13 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                 ],
               ),
             ),
-          if (isVideo && r.sourcePath.isNotEmpty && file.existsSync()) ...[
+          if (canReview) ...[
             ClipRRect(
               borderRadius: BorderRadius.circular(12),
               child: InlineVideoPlayer(
-                videoPath: (r.hasLabeledVideo &&
+                key: _inlinePlayer,
+                videoPath:
+                    (r.hasLabeledVideo &&
                         File(r.labeledVideoPath!).existsSync() &&
                         _showLabeledVideo)
                     ? r.labeledVideoPath!
@@ -713,10 +761,18 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
             color: reason == null ? null : Colors.orange.shade50,
             child: ListTile(
               leading: Icon(
-                reason == null
+                isCandidate
+                    ? (hit?.seenAtMs != null
+                          ? AppIcons.visibility
+                          : AppIcons.hearing)
+                    : reason == null
                     ? Icons.check_circle_outline
                     : Icons.help_outline,
-                color: reason == null ? Colors.green : Colors.orange,
+                color: isCandidate
+                    ? Theme.of(context).colorScheme.tertiary
+                    : reason == null
+                    ? Colors.green
+                    : Colors.orange,
               ),
               title: Text(
                 reason == null
@@ -727,11 +783,17 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                 [
                   if (reason != null && hit != null)
                     '低置信度候选：${hit.displayName} $hitPct%',
-                  if (reason == null && hit != null)
+                  if (reason == null && hit != null && hit.isManual)
+                    AppLocalizations.of(context)!.detectionSourceManual,
+                  if (reason == null && hit != null && !hit.isManual)
                     '${hit.scientificName} · 置信度 $hitPct%',
-                  if (isVideo) '类型：视频声画联合识别',
-                  if (isPhoto || isVideo || r.regionFilterApplied)
-                    priorSummary,
+                  if (isCandidate)
+                    hit?.seenAtMs != null
+                        ? l10n!.batchVisualCandidate
+                        : l10n!.batchAudioCandidate
+                  else if (isVideo)
+                    '类型：视频声画联合识别',
+                  if (isPhoto || isVideo || r.regionFilterApplied) priorSummary,
                   if (!isPhoto && !isVideo) '门槛 $thrPct%',
                   if (r.captureTime != null) '拍摄 ${r.captureTime}',
                   if (hit != null) '点击查看图鉴详情',
@@ -760,7 +822,16 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
                 threshold: 0.0,
               ),
           ],
-          if (isPhoto && r.birdDetected == false) ...[
+          if (isPhoto && r.photoConfirmed)
+            for (final h in r.topHits.where((h) => h.isManual)) HitTile(hit: h),
+          if (isPhoto && r.reanalysisHits.isNotEmpty) ...[
+            ListTile(
+              leading: const Icon(AppIcons.visibility),
+              title: Text(l10n!.batchVisualCandidate),
+            ),
+            for (final h in r.reanalysisHits) HitTile(hit: h),
+          ],
+          if (isPhoto && !r.photoConfirmed && r.birdDetected == false) ...[
             const Padding(
               padding: EdgeInsets.fromLTRB(4, 12, 4, 4),
               child: Text(
@@ -770,7 +841,55 @@ class _BatchDetailScreenState extends ConsumerState<BatchDetailScreen> {
             ),
             for (final h in r.topHits.take(3)) HitTile(hit: h),
           ],
-          if (!isPhoto) ...[
+          if (r.scan != null)
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Text(
+                r.scan == BatchScan.quick
+                    ? l10n!.batchScanQuick
+                    : l10n!.batchScanDetailed,
+              ),
+            ),
+          if (isVideo) ...[
+            if (r.videoUnavailable) Text(l10n!.batchVideoUnavailable),
+            if (r.audioUnavailable) Text(l10n!.batchAudioUnavailable),
+            if (canReview && (r.seen.isNotEmpty || r.heard.isNotEmpty))
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: Text(l10n!.batchEvidenceHint),
+              ),
+            for (final group in [
+              (
+                hits: r.seen,
+                title: l10n!.detectionEvidenceSeen,
+                icon: AppIcons.visibility,
+              ),
+              (
+                hits: r.heard,
+                title: l10n.detectionEvidenceHeard,
+                icon: AppIcons.hearing,
+              ),
+            ])
+              if (group.hits.isNotEmpty) ...[
+                ListTile(
+                  leading: Icon(group.icon),
+                  title: Text(
+                    group.title,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+                for (final h in group.hits)
+                  HitTile(hit: h, onReview: canReview ? _playEvidence : null),
+              ],
+            if (r.topHits.any(
+              (h) => h.seenAtMs == null && h.heardAtMs == null,
+            )) ...[
+              Text(l10n.batchVideoResults),
+              for (final h in r.topHits)
+                if (h.seenAtMs == null && h.heardAtMs == null) HitTile(hit: h),
+            ],
+          ],
+          if (!isPhoto && !isVideo) ...[
             const Padding(
               padding: EdgeInsets.fromLTRB(4, 12, 4, 4),
               child: Text(
@@ -1050,19 +1169,46 @@ class _FullScreenPhotoViewerState
 }
 
 class HitTile extends ConsumerWidget {
-  const HitTile({super.key, required this.hit});
+  const HitTile({super.key, required this.hit, this.onReview});
   final BatchSpeciesHit hit;
+  final ValueChanged<int>? onReview;
+
+  static String timeLabel(int ms) {
+    final duration = Duration(milliseconds: ms);
+    final min = duration.inMinutes.toString().padLeft(2, '0');
+    final sec = (duration.inSeconds % 60).toString().padLeft(2, '0');
+    final tenth = (ms % 1000) ~/ 100;
+    return '$min:$sec.$tenth';
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return ListTile(
       dense: true,
       title: Text(hit.displayName + (hit.isNonBird ? '（非鸟类）' : '')),
-      subtitle: Text(hit.scientificName),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(hit.scientificName),
+          if ((hit.seenAtMs ?? hit.heardAtMs) case final time?)
+            if (onReview == null)
+              Text(timeLabel(time))
+            else
+              TextButton.icon(
+                onPressed: () => onReview!(time),
+                icon: const Icon(AppIcons.playArrowRounded),
+                label: Text(timeLabel(time)),
+              ),
+        ],
+      ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text('${(hit.confidence * 100).toStringAsFixed(1)}%'),
+          Text(
+            hit.isManual
+                ? AppLocalizations.of(context)!.detectionSourceManual
+                : '${(hit.confidence * 100).toStringAsFixed(1)}%',
+          ),
           const SizedBox(width: 4),
           const Icon(Icons.chevron_right, size: 18),
         ],

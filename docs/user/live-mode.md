@@ -6,6 +6,26 @@ Live Mode is the fastest way to listen through the phone microphone and review d
 
 From the Home screen, tap the **Live Mode** card with the :app-micRounded: icon.
 
+## Photographing a sighting
+
+Use the camera button during Live Mode, Point Count, or Survey to take a photo. Review the checked boxes, pick a different candidate if needed, or add a species manually. Confirming saves the same choices and the original capture time in the Session and the batch album. A manual entry has no model score in the album.
+
+## Following a bird with Live Camera
+
+Open **Live Camera** from Home to identify birds in the viewfinder. Tap a bird to set the focus and exposure point on supported devices. If the detector missed a small subject, the app also checks a local crop. Tap the result for species details, tap another bird to switch, or use the close button to return to the full view. A series of missed detections also ends tracking. The tracker uses box overlap and can lose a fast-moving bird.
+
+For a distant bird, long-press near it or tap the zoom indicator. Tap the bird in the magnified preview. This leaves the camera zoom unchanged. The first search checks a small area around that point. An optional second pass covers a wider area nearby. The bird may move while you pick a point. Tap again if it has left that area.
+
+When the close-up is available, tap the thumbnail to see the original selection with its candidate scores. You can zoom in, switch candidates and compare with another confirmed photo or the installed field guide. The scores belong to the frozen image. A score below the current batch threshold marks a tracked bird or saved photo as pending review. The app still shows the full candidate list. On a small, blurry bird, a stable box alone does not confirm the species.
+
+Automatic analysis pauses during comparison. On Android, the app also suspends the camera's analysis stream while you inspect a still and pauses the hidden preview during full-screen comparison. Power saving and elevated temperatures can disable the extra detail pass. The regular preview and tracking still use the same detector.
+
+Tap **Save** to take a photo. The app checks the captured image before assigning a species. While a target is active, identification focuses on that bird. Close the selection before saving if you want the usual full-scene scan.
+
+Hold **Save** to review up to three seconds of recent previews. Pinch to inspect the image, select a frame, and tap **Save**. The suggested frame uses sharpness, exposure, and framing. The saved image has the displayed preview resolution, which can be lower than a regular photo. Only the selected frame is saved. The live buffer holds at most seven previews and 12 MiB of RGB data. Switching cameras, zooming, rotating the view, starting a recording, or leaving the app clears it.
+
+You can still record plain or labeled videos. Photo capture and preview review are unavailable during recording. On Android, power saving or heat can slow automatic analysis. At a critical thermal level, analysis pauses while the preview stays open. Use the information button to show or hide processing time and the measured frame rate.
+
 ## Quick Listen
 
 Quick Listen starts listening in a single tap, without opening the app and navigating in first — useful when you hear something you want identified before it stops calling. Every entry point below opens Live Mode and begins listening straight away, whatever the **Auto-start recording** setting is set to, and none of them changes that setting.

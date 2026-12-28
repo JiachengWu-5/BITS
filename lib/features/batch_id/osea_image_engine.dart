@@ -396,6 +396,7 @@ class OseaImageEngine {
     Uint8List bytes, {
     int maxSide = 1280,
     bool classifyFullFrameFallback = false,
+    Future<DetBox?> Function(RgbBuffer)? locateSubject,
   }) async {
     await load();
     final upright = await compute(_decodeAndOrientBytes, bytes);
@@ -404,6 +405,7 @@ class OseaImageEngine {
       maxSide: maxSide,
       classifyFullFrameFallback: classifyFullFrameFallback,
       cascade: DetectionCascade.full,
+      locateSubject: locateSubject,
       gammas: gammaValues,
       computeRawHits: true,
     );
@@ -582,14 +584,17 @@ class OseaImageEngine {
     DetBox box, {
     List<double> gammas = const [1.0],
     bool computeRawHits = false,
+    // Optional local pixel coordinates. The result stays in the full frame.
+    DetBox? sampleBox,
   }) async {
     await load();
+    final sample = sampleBox ?? box;
     final rgb224 = cropSquareContextAndResizeRgb(
       upright,
-      top: box.top,
-      left: box.left,
-      bottom: box.bottom,
-      right: box.right,
+      top: sample.top,
+      left: sample.left,
+      bottom: sample.bottom,
+      right: sample.right,
       dstW: _clsInputSize,
       dstH: _clsInputSize,
       contextMargin: cropContextMargin,
@@ -661,20 +666,31 @@ class OseaImageEngine {
     required List<double> gammas,
     required bool computeRawHits,
     int? detectorMaxSide,
+    Future<DetBox?> Function(RgbBuffer)? locateSubject,
   }) async {
     final working = _downscaleIfNeeded(upright, maxSide);
-    final detResult = await detectRgb(
-      upright,
-      detectorFrame: detectorMaxSide == null
-          ? working
-          : _downscaleIfNeeded(working, detectorMaxSide),
-      cascade: cascade,
-      detectorMaxSide: detectorMaxSide,
-      paddedFallback: paddedFallback,
-      deduplicate: deduplicate,
-    );
-    final detections = detResult.boxes;
-    final stage = detResult.stage;
+    final List<DetBox> detections;
+    final String stage;
+    if (locateSubject == null) {
+      final result = await detectRgb(
+        upright,
+        detectorFrame: detectorMaxSide == null
+            ? working
+            : _downscaleIfNeeded(working, detectorMaxSide),
+        cascade: cascade,
+        detectorMaxSide: detectorMaxSide,
+        paddedFallback: paddedFallback,
+        deduplicate: deduplicate,
+      );
+      detections = result.boxes;
+      stage = result.stage;
+    } else {
+      // Re-detect on the actual photo. Never transfer a preview prediction,
+      // or substitute an unrelated bird if the selected subject has gone.
+      final subject = await locateSubject(working);
+      detections = [if (subject != null) subject];
+      stage = subject == null ? 'none' : 'target';
+    }
 
     final out = <BatchDetection>[];
     if (detections.isNotEmpty) {

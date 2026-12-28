@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Long-press a distant bird in Live Camera to choose a precise point on a magnified preview. The tracking thumbnail opens the selected frame with its original candidates. Compare them with other confirmed photos or the offline field guide.
+- Batch Analysis adds a photo review queue and a personal species album. Correct individual birds, add a species, write a local field note or skip a photo. The original suggestions and Session remain intact. CSV exports include the review status and confirmed scientific names. Notes stay private.
+
+- Live Camera can follow a tapped bird and search a smaller area when the first pass missed it. Hold Save to choose a preview from the last three seconds. A tap still captures a full-resolution photo.
+- Long batch imports offer quick and detailed scans. Video results show separate visual and audio candidates with playback links. CSV exports retain the existing columns and append the scan mode and timed evidence.
 - Tapping the annotated photo on a batch photo detail page opens it fullscreen. Fullscreen keeps the same image actions as the detail photo: pinch zoom and pan, long-press to save, **保存标注图**, and the label-style toggle, including 雷霆大字. The overlay updates to the chosen style. Close with the close button, the system back button, or a tap while the photo is not zoomed. A long-press does not close fullscreen. Save is offered only when the photo has detection boxes and the source file is still present, matching the detail page. Location re-identification stays on the detail page. If the source file is missing, fullscreen is not offered. Tapping a result in the list still opens the detail page.
 - Annotated identification photos can be saved to the phone gallery (`Pictures/BITS`). Export uses the current label style, including 雷霆大字, and can hide confidence percentages. Long-pressing a photo result or the annotated detail image offers **保存带标注的图片到本地**.
 - Batch photo details and region settings can fill latitude and longitude with **使用当前位置**, an offline place list, or the map picker. Manual coordinate entry remains.
@@ -16,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Live Camera now allows recovery time after expensive frames. Android power saving and thermal status can slow or temporarily pause automatic analysis. For common 1080p previews, conversion and resizing now share a single pass.
 - The spatiotemporal prior now uses BirdNET+ Geomodel V4.1. The app still detects the same 10,223 species, and taxonomy stays at v0.5-Nov2026. Location scores change, so Explore lists and identification ranking can differ from V4.0.
 - Android: BirdNET Live is no longer part of Android's cloud backup.
 - The HTML report no longer contacts any server when it is opened. It asks before loading species photos and the map, and can remember the answer for later reports.
@@ -25,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Quick audio scans sample the entire recording, including its end. Audio in videos uses the same schedule.
+- The Android App Bundle keeps the three offline camera models in the base module.
+- Concurrent camera and batch saves preserve each other. Changing a location and reanalyzing a reviewed photo keeps the selected names, capture time, and culling marks. New suggestions appear separately.
+- Photos taken in Live Mode, Survey, and Point Count keep the selected species and capture time in both the Session and the batch album. Manual entries carry no model score in the album.
 - Uploads no longer hand a destination's credential to a different server when the destination redirects there, and such an upload is no longer counted as done. On Android and Windows the redirect is not followed at all; adding a destination that redirects elsewhere now says so.
 - **Clear All Data** also removes the copy of an audio file that another app shared for File Analysis.
 - iOS: the app no longer declares camera and photo library access it never used.

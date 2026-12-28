@@ -8,7 +8,13 @@ import '../providers/detection_label_style_provider.dart';
 /// Uses a simple icon/text chip for now so a custom icon asset can be swapped
 /// in cleanly later.
 class DetectionLabelStyleToggleButton extends ConsumerWidget {
-  const DetectionLabelStyleToggleButton({super.key, this.onDark = false});
+  const DetectionLabelStyleToggleButton({
+    super.key,
+    this.onDark = false,
+    this.compact = false,
+  });
+
+  final bool compact;
 
   final bool onDark;
 
@@ -33,8 +39,8 @@ class DetectionLabelStyleToggleButton extends ConsumerWidget {
         color: isLightBar
             ? const Color.fromRGBO(28, 34, 44, 0.85)
             : (isEndfield
-                ? const Color.fromRGBO(255, 255, 255, 0.22)
-                : const Color.fromRGBO(0, 0, 0, 0.35)),
+                  ? const Color.fromRGBO(255, 255, 255, 0.22)
+                  : const Color.fromRGBO(0, 0, 0, 0.35)),
       ),
       child: Image.asset(
         'assets/images/label_style_switch_icon.png',
@@ -43,28 +49,49 @@ class DetectionLabelStyleToggleButton extends ConsumerWidget {
     );
 
     return Tooltip(
-      message: tooltip,
+      message: compact ? '$tooltip · $label' : tooltip,
       child: InkWell(
         borderRadius: BorderRadius.circular(20),
-        onTap: () =>
-            ref.read(detectionLabelStyleProvider.notifier).toggle(),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              iconWidget,
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: onDark ? Colors.white : null,
-                  fontWeight: FontWeight.w600,
+        onTap: () => ref.read(detectionLabelStyleProvider.notifier).toggle(),
+        child: compact
+            ? SizedBox(
+                width: 54,
+                height: 50,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    iconWidget,
+                    SizedBox(
+                      height: 16,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label,
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(color: onDark ? Colors.white : null),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    iconWidget,
+                    const SizedBox(width: 6),
+                    Text(
+                      label,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: onDark ? Colors.white : null,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-        ),
       ),
     );
   }

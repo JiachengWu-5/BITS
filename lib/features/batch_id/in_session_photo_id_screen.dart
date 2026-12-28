@@ -23,13 +23,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../shared/services/media_save_service.dart';
 import '../../shared/utils/app_icons.dart';
 import '../../shared/utils/uuid.dart';
-import '../explore/explore_providers.dart';
 import '../explore/widgets/species_info_overlay.dart';
 import '../history/session_review_screen.dart';
 import '../live/live_session.dart';
 import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
+import '../../l10n/app_localizations.dart';
 import 'batch_record.dart';
+import 'candidate_comparison.dart';
 import 'batch_store.dart';
 import 'osea_image_engine.dart';
 import 'region_distribution.dart';
@@ -55,12 +56,14 @@ class InSessionPhotoIdResult {
   const InSessionPhotoIdResult({
     required this.hits,
     required this.photoPath,
+    this.capturedAt,
     this.latitude,
     this.longitude,
   });
 
   final List<InSessionPhotoHit> hits;
   final String photoPath;
+  final DateTime? capturedAt;
   final double? latitude;
   final double? longitude;
 }
@@ -76,6 +79,63 @@ abstract final class InSessionPhotoIdHelper {
     return 'photo_${stamp.year}${two(stamp.month)}${two(stamp.day)}'
         '_${two(stamp.hour)}${two(stamp.minute)}${two(stamp.second)}'
         '_${three(stamp.millisecond)}.jpg';
+  }
+
+  /// Use one selection for the session, album, annotation painter and exports.
+  /// Multiple checked boxes of the same species remain visible on the photo.
+  static ({
+    List<InSessionPhotoHit> hits,
+    List<BatchSpeciesHit> species,
+    OseaImageResult photo,
+  })
+  confirmedSelection({
+    required List<BatchDetection> detections,
+    required Iterable<int> checked,
+    required Map<int, int> choices,
+    required Iterable<InSessionPhotoHit> manual,
+  }) {
+    final boxes = <BatchDetection>[];
+    final species = <String, BatchSpeciesHit>{};
+    final hits = <String, InSessionPhotoHit>{};
+    for (final i in checked) {
+      if (i < 0 || i >= detections.length) continue;
+      final d = detections[i];
+      final choice = choices[i] ?? 0;
+      if (choice < 0 || choice >= d.hits.length) continue;
+      final h = d.hits[choice];
+      final key = h.scientificName;
+      if (key.isEmpty) continue;
+      boxes.add(d.withChoice(choice));
+      if (species.containsKey(key) &&
+          species[key]!.confidence >= h.confidence) {
+        continue;
+      }
+      species[key] = h;
+      hits[key] = InSessionPhotoHit(
+        scientificName: key,
+        commonName: h.displayName,
+        confidence: h.confidence,
+      );
+    }
+    for (final h in manual) {
+      final key = h.scientificName.isEmpty ? h.commonName : h.scientificName;
+      if (key.isEmpty || hits.containsKey(key)) continue;
+      hits[key] = h;
+      species[key] = BatchSpeciesHit(
+        scientificName: h.scientificName,
+        commonNameEn: h.commonName,
+        commonNameZh: '',
+        confidence: h.confidence,
+        isManual: true,
+      );
+    }
+    final names = species.values.toList()
+      ..sort((a, b) => b.confidence.compareTo(a.confidence));
+    return (
+      hits: hits.values.toList(),
+      species: names,
+      photo: OseaImageResult(detected: boxes.isNotEmpty, detections: boxes),
+    );
   }
 
   /// Returns deduplicated species hits from [result] keeping the highest
@@ -435,9 +495,9 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
       _error = null;
     });
     try {
+      final stamp = DateTime.now();
       final shot = await c.takePicture();
       final bytes = await shot.readAsBytes();
-      final stamp = DateTime.now();
       // Pause preview while reviewing/identifying to save battery & heat.
       try {
         await c.pausePreview();
@@ -564,7 +624,8 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
   Future<void> _pickManualSpecies() async {
     final start = widget.sessionStart ?? DateTime.now();
     final posSec =
-        DateTime.now().difference(start).inMilliseconds / 1000.0;
+        (_capturedAt ?? DateTime.now()).difference(start).inMilliseconds /
+        1000.0;
     final picked = await Navigator.of(context).push<AddSpeciesResult>(
       MaterialPageRoute(
         builder: (_) => AddSpeciesOverlay(
@@ -596,39 +657,22 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
     });
   }
 
-  List<InSessionPhotoHit> _collectConfirmedHits() {
-    final hits = <InSessionPhotoHit>[];
-    final seen = <String>{};
-    final detections = _result?.detections ?? const [];
-    for (final idx in _selectedBoxIndices) {
-      if (idx < 0 || idx >= detections.length) continue;
-      final det = detections[idx];
-      if (det.hits.isEmpty) continue;
-      final candIdx = (_chosenCandidateIndex[idx] ?? 0).clamp(
-        0,
-        det.hits.length - 1,
-      );
-      final h = det.hits[candIdx];
-      if (h.scientificName.isEmpty || !seen.add(h.scientificName)) continue;
-      hits.add(
-        InSessionPhotoHit(
-          scientificName: h.scientificName,
-          commonName: h.displayName,
-          confidence: h.confidence,
-        ),
-      );
-    }
-    for (final m in _manualHits) {
-      final key = '${m.scientificName}|${m.commonName}';
-      if (!seen.add(m.scientificName) && !seen.add(key)) continue;
-      hits.add(m);
-    }
-    return hits;
-  }
+  ({
+    List<InSessionPhotoHit> hits,
+    List<BatchSpeciesHit> species,
+    OseaImageResult photo,
+  })
+  _selection() => InSessionPhotoIdHelper.confirmedSelection(
+    detections: _result?.detections ?? const [],
+    checked: _selectedBoxIndices,
+    choices: _chosenCandidateIndex,
+    manual: _manualHits,
+  );
 
   Future<void> _confirmAndReturn() async {
     final bytes = _capturedBytes;
-    final hits = _collectConfirmedHits();
+    final selection = _selection();
+    final hits = selection.hits;
     if (bytes == null || hits.isEmpty || _confirming) return;
     setState(() => _confirming = true);
     try {
@@ -647,33 +691,31 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
       // Best-effort copy into BatchStore so the photo also appears in the
       // user's personal batch album / footprint map without risking the
       // active session record if storage fails.
-      final res = _result;
-      if (res != null) {
-        try {
-          final sightingDir = Directory('${dir.path}/live_sightings');
-          await sightingDir.create(recursive: true);
-          final batchName = 'session_$fileName';
-          final batchPath = '${sightingDir.path}/$batchName';
-          await File(batchPath).writeAsBytes(bytes, flush: true);
-          final record = BatchIdController.recordFromImageResult(
-            res,
-            id: generateUuidV4(),
-            sourcePath: batchPath,
-            sourceName: batchName,
-            analyzedAt: stamp,
-            captureTime: stamp,
-            latitude: widget.latitude,
-            longitude: widget.longitude,
-            regionFilterApplied: _geoPriorApplied,
-            regionLatitude: widget.latitude,
-            regionLongitude: widget.longitude,
-            regionLabel: _geoPriorApplied ? '轨迹时空先验' : null,
-          );
-          final store = await BatchStore.open();
-          await store.addAll([record]);
-        } catch (e) {
-          debugPrint('[InSessionPhotoId] BatchStore write skipped: $e');
-        }
+      try {
+        final sightingDir = Directory('${dir.path}/live_sightings');
+        await sightingDir.create(recursive: true);
+        final batchName = 'session_$fileName';
+        final batchPath = '${sightingDir.path}/$batchName';
+        await File(batchPath).writeAsBytes(bytes, flush: true);
+        final record = BatchIdController.recordFromImageResult(
+          selection.photo,
+          confirmedSpecies: selection.species,
+          id: generateUuidV4(),
+          sourcePath: batchPath,
+          sourceName: batchName,
+          analyzedAt: stamp,
+          captureTime: stamp,
+          latitude: widget.latitude,
+          longitude: widget.longitude,
+          regionFilterApplied: _geoPriorApplied,
+          regionLatitude: widget.latitude,
+          regionLongitude: widget.longitude,
+          regionLabel: _geoPriorApplied ? '轨迹时空先验' : null,
+        );
+        final store = await BatchStore.open();
+        await store.addAll([record]);
+      } catch (e) {
+        debugPrint('[InSessionPhotoId] BatchStore write skipped: $e');
       }
 
       _tempCommitted = true;
@@ -690,6 +732,7 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
         InSessionPhotoIdResult(
           hits: hits,
           photoPath: sessionPhotoPath,
+          capturedAt: stamp,
           latitude: widget.latitude,
           longitude: widget.longitude,
         ),
@@ -966,7 +1009,7 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
   Widget _buildReviewScaffold(BuildContext context) {
     final theme = Theme.of(context);
     final result = _result;
-    final confirmedHits = _collectConfirmedHits();
+    final confirmedHits = _selection().hits;
     final isLandscape =
         MediaQuery.of(context).orientation == Orientation.landscape;
 
@@ -1249,6 +1292,30 @@ class _InSessionPhotoIdScreenState extends ConsumerState<InSessionPhotoIdScreen>
                 ),
               ],
             ),
+            if (_capturedTempPath != null)
+              TextButton.icon(
+                icon: const Icon(AppIcons.menuBook),
+                label: Text(AppLocalizations.of(context)!.reviewCompare),
+                onPressed: () async {
+                  final index = await CandidateComparison(
+                    subject: AlbumPhoto(
+                      path: _capturedTempPath!,
+                      box: detection,
+                      maxSide: 1440,
+                    ),
+                    candidates: hits,
+                    sourcePath: _capturedTempPath,
+                    initial: chosenIdx,
+                    allowChoice: true,
+                  ).open(context);
+                  if (mounted && index != null) {
+                    setState(() {
+                      _chosenCandidateIndex[boxIndex] = index;
+                      _selectedBoxIndices.add(boxIndex);
+                    });
+                  }
+                },
+              ),
             if (hits.length > 1)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 2, 8, 4),

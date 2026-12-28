@@ -95,13 +95,21 @@ class NativeVideoPlayerController {
     }
   }
 
-  Future<void> seekTo(Duration pos) async {
+  /// Leave one second to see a last-frame sighting before playback stops.
+  static Duration reviewStart(Duration requested, Duration duration) {
+    final lastStart = duration - const Duration(seconds: 1);
+    if (requested.isNegative || lastStart.isNegative) return Duration.zero;
+    return requested > lastStart ? lastStart : requested;
+  }
+
+  Future<void> seekTo(Duration pos, {bool review = false}) async {
     final pid = _playerId;
     if (pid == null || _disposed) return;
     final ms = pos.inMilliseconds.clamp(0, _duration.inMilliseconds);
     await _channel.invokeMethod<void>('seekTo', {
       'playerId': pid,
       'positionMs': ms,
+      if (review) 'review': true,
     });
     _position = Duration(milliseconds: ms);
     _isCompleted = false;
@@ -165,6 +173,7 @@ class InlineVideoPlayer extends StatefulWidget {
     required this.videoPath,
     this.title,
     this.autoPlay = false,
+    this.initialPosition,
     this.looping = false,
     this.showFullscreenButton = true,
     this.maxHeight = 360,
@@ -173,15 +182,16 @@ class InlineVideoPlayer extends StatefulWidget {
   final String videoPath;
   final String? title;
   final bool autoPlay;
+  final Duration? initialPosition;
   final bool looping;
   final bool showFullscreenButton;
   final double? maxHeight;
 
   @override
-  State<InlineVideoPlayer> createState() => _InlineVideoPlayerState();
+  State<InlineVideoPlayer> createState() => InlineVideoPlayerState();
 }
 
-class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
+class InlineVideoPlayerState extends State<InlineVideoPlayer> {
   NativeVideoPlayerController? _controller;
   Timer? _ticker;
   String? _error;
@@ -226,9 +236,17 @@ class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
         await ctrl.dispose();
         return;
       }
+      if (widget.initialPosition case final pos?) {
+        await ctrl.seekTo(
+          NativeVideoPlayerController.reviewStart(pos, ctrl.duration),
+          review: true,
+        );
+        if (!mounted || _controller != ctrl) return;
+      }
       if (widget.autoPlay) {
         await ctrl.play();
       }
+      if (!mounted || _controller != ctrl) return;
       _startTicker();
       setState(() => _loading = false);
     } catch (e) {
@@ -276,12 +294,16 @@ class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _openFullscreen() async {
+  Future<void> pauseForReview() async {
     final ctrl = _controller;
     if (ctrl != null && ctrl.isPlaying) {
       await ctrl.pause();
       if (mounted) setState(() {});
     }
+  }
+
+  Future<void> _openFullscreen() async {
+    await pauseForReview();
     if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -443,10 +465,12 @@ class FullScreenVideoPlayerScreen extends StatefulWidget {
     super.key,
     required this.videoPath,
     required this.title,
+    this.initialPosition,
   });
 
   final String videoPath;
   final String title;
+  final Duration? initialPosition;
 
   @override
   State<FullScreenVideoPlayerScreen> createState() =>
@@ -526,6 +550,7 @@ class _FullScreenVideoPlayerScreenState
           videoPath: widget.videoPath,
           title: widget.title,
           autoPlay: true,
+          initialPosition: widget.initialPosition,
           showFullscreenButton: false,
           maxHeight: null,
         ),

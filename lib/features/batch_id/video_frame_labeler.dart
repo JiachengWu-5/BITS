@@ -186,7 +186,7 @@ abstract final class VideoLabelHelper {
         if (h != null && h.scientificName.isNotEmpty) {
           final prev = bestBySci[h.scientificName];
           if (prev == null || h.confidence > prev.confidence) {
-            bestBySci[h.scientificName] = h;
+            bestBySci[h.scientificName] = h.seenAt(s.timeUs ~/ 1000);
           }
         }
         final frameScore = d.confidence * 0.7 + d.detectorScore * 0.3;

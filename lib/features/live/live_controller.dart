@@ -1009,6 +1009,7 @@ class LiveController {
     bool userSpecified = false,
     double confidence = 1.0,
     String? photoPath,
+    DateTime? capturedAt,
   }) {
     final session = _session;
     if (session == null) return null;
@@ -1016,7 +1017,7 @@ class LiveController {
       scientificName: scientificName,
       commonName: commonName,
       confidence: confidence.clamp(0.0, 1.0).toDouble(),
-      timestamp: DateTime.now(),
+      timestamp: capturedAt ?? DateTime.now(),
       source: userSpecified
           ? DetectionSource.userSpecified
           : DetectionSource.manual,

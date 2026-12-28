@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../l10n/app_localizations.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import 'annotated_photo_export.dart';
 import 'batch_compare_screen.dart';
@@ -13,6 +14,8 @@ import 'batch_footprint_map_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_photo_location.dart';
 import 'batch_record.dart';
+import 'photo_review_library.dart';
+import 'batch_scan.dart';
 import 'batch_store.dart';
 import 'batch_summary_poster_screen.dart';
 import 'live_camera_screen.dart';
@@ -494,7 +497,49 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
         }
       }
     }
-    await _controller.analyzePaths(paths);
+    if (!mounted) return;
+    await _controller.analyzePaths(paths, chooseScan: _chooseScan);
+  }
+
+  Future<BatchScan?> _chooseScan() async {
+    if (!mounted) return null;
+    final l10n = AppLocalizations.of(context)!;
+    return showDialog<BatchScan>(
+      context: context,
+      builder: (dialog) => SimpleDialog(
+        title: Text(l10n.batchScanTitle),
+        children: [
+          for (final mode in BatchScan.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialog, mode),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    mode == BatchScan.quick
+                        ? l10n.batchScanQuick
+                        : l10n.batchScanDetailed,
+                    style: Theme.of(dialog).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    mode == BatchScan.quick
+                        ? l10n.batchScanQuickHint
+                        : l10n.batchScanDetailedHint,
+                  ),
+                ],
+              ),
+            ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: Text(l10n.cancel),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _exportAnnotatedPhotos() async {
@@ -677,6 +722,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                         Navigator.of(context).push(
                           MaterialPageRoute<void>(
                             builder: (_) => BatchFootprintMapScreen(
+                              reviewController: _controller,
                               records: store.records,
                               threshold: _threshold,
                             ),
@@ -856,6 +902,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
               controller: _tabs,
               children: [
                 _RecordsList(
+                  showReview: true,
                   records: store?.records.reversed.toList() ?? const [],
                   threshold: _threshold,
                   initialPriorType: _priorType,
@@ -867,6 +914,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onDeleteRecord: _deleteSingleRecord,
                   onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  reviewController: _controller,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
                   emptyHint:
@@ -875,6 +923,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                 _BurstCullingTab(
                   records: store?.records ?? const [],
                   threshold: _threshold,
+                  reviewController: _controller,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
                   onDeleteIds: _confirmAndDeleteIds,
@@ -892,6 +941,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onDeleteRecord: _deleteSingleRecord,
                   onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  reviewController: _controller,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
                   emptyHint: '暂无按物种分组的结果',
@@ -908,6 +958,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onDeleteRecord: _deleteSingleRecord,
                   onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  reviewController: _controller,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
                   emptyHint: '暂无按日期分组的结果（依赖 EXIF 拍摄时间）',
@@ -929,6 +980,7 @@ class _BatchIdScreenState extends ConsumerState<BatchIdScreen>
                   onDeleteRecord: _deleteSingleRecord,
                   onAttachLabeledVideo: _controller.attachLabeledVideo,
                   onReanalyzeWithLocation: _reanalyzeWithLocation,
+                  reviewController: _controller,
                   onToggleFavorite: _controller.toggleFavorite,
                   onToggleRejected: _controller.toggleRejected,
                   emptyHint: '没有未识别的记录',
@@ -1013,7 +1065,10 @@ class _ProgressBanner extends StatelessWidget {
 }
 
 class _RecordsList extends StatelessWidget {
+  final bool showReview;
+
   const _RecordsList({
+    this.showReview = false,
     required this.records,
     required this.emptyHint,
     required this.threshold,
@@ -1026,6 +1081,7 @@ class _RecordsList extends StatelessWidget {
     this.onDeleteRecord,
     this.onAttachLabeledVideo,
     required this.onReanalyzeWithLocation,
+    required this.reviewController,
     required this.onToggleFavorite,
     required this.onToggleRejected,
   });
@@ -1055,6 +1111,7 @@ class _RecordsList extends StatelessWidget {
     GeoPriorType priorType,
     bool clearLocationPrior,
   ) onReanalyzeWithLocation;
+  final BatchIdController reviewController;
   final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
 
@@ -1068,30 +1125,39 @@ class _RecordsList extends StatelessWidget {
         ),
       );
     }
+    final hasReview = showReview && !selectionMode &&
+        records.any((r) => r.kind == BatchMediaKind.photo);
     return ListView.separated(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 150),
-      itemCount: records.length,
+      itemCount: records.length + (hasReview ? 1 : 0),
       separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (context, i) => RecordTile(
-        record: records[i],
-        threshold: threshold,
-        initialPriorType: initialPriorType,
-        initialWeek: initialWeek,
-        selectionMode: selectionMode,
-        selected: selectedIds.contains(records[i].id),
-        onToggleSelect: onToggleSelect == null
-            ? null
-            : () => onToggleSelect!(records[i].id),
-        onLongPress: onLongPressSelect == null
-            ? null
-            : () => onLongPressSelect!(records[i].id),
-        onDelete: onDeleteRecord,
-        onAttachLabeledVideo: onAttachLabeledVideo,
-        onReanalyzeWithLocation: onReanalyzeWithLocation,
-        onToggleFavorite: onToggleFavorite,
-        onToggleRejected: onToggleRejected,
-        compareCandidates: records,
-      ),
+      itemBuilder: (context, index) {
+        if (hasReview && index == 0) {
+          return ReviewEntry(controller: reviewController, photos: records);
+        }
+        final i = hasReview ? index - 1 : index;
+        return RecordTile(
+          record: records[i],
+          threshold: threshold,
+          initialPriorType: initialPriorType,
+          initialWeek: initialWeek,
+          selectionMode: selectionMode,
+          selected: selectedIds.contains(records[i].id),
+          onToggleSelect: onToggleSelect == null
+              ? null
+              : () => onToggleSelect!(records[i].id),
+          onLongPress: onLongPressSelect == null
+              ? null
+              : () => onLongPressSelect!(records[i].id),
+          onDelete: onDeleteRecord,
+          onAttachLabeledVideo: onAttachLabeledVideo,
+          onReanalyzeWithLocation: onReanalyzeWithLocation,
+          reviewController: reviewController,
+          onToggleFavorite: onToggleFavorite,
+          onToggleRejected: onToggleRejected,
+          compareCandidates: records,
+        );
+      },
     );
   }
 }
@@ -1100,6 +1166,7 @@ class _BurstCullingTab extends StatefulWidget {
   const _BurstCullingTab({
     required this.records,
     required this.threshold,
+    required this.reviewController,
     required this.onToggleFavorite,
     required this.onToggleRejected,
     this.onDeleteIds,
@@ -1108,6 +1175,7 @@ class _BurstCullingTab extends StatefulWidget {
 
   final List<BatchRecord> records;
   final double threshold;
+  final BatchIdController reviewController;
   final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
   final Future<void> Function(Set<String> ids)? onDeleteIds;
@@ -1218,7 +1286,7 @@ class _BurstCullingTabState extends State<_BurstCullingTab> {
                         ),
                         subtitle: Text(
                           '画质 ${(r.effectiveQualityScore ?? 0).toStringAsFixed(0)}'
-                          ' · 置信 ${(r.top!.confidence * 100).toStringAsFixed(0)}%'
+                          '${r.top!.isManual ? '' : ' · 置信 ${(r.top!.confidence * 100).toStringAsFixed(0)}%'}'
                           '${r.isFavorite ? ' · 已精选' : ''}'
                           '${r.isRejected ? ' · 已标废' : ''}',
                         ),
@@ -1251,6 +1319,7 @@ class _BurstCullingTabState extends State<_BurstCullingTab> {
                             builder: (_) => BatchDetailScreen(
                               record: r,
                               threshold: widget.threshold,
+                              reviewController: widget.reviewController,
                               onToggleFavorite: widget.onToggleFavorite,
                               onToggleRejected: widget.onToggleRejected,
                               onDelete: widget.onDeleteRecord,
@@ -1282,6 +1351,7 @@ class _GroupedList extends StatelessWidget {
     this.onDeleteRecord,
     this.onAttachLabeledVideo,
     required this.onReanalyzeWithLocation,
+    required this.reviewController,
     required this.onToggleFavorite,
     required this.onToggleRejected,
   });
@@ -1311,6 +1381,7 @@ class _GroupedList extends StatelessWidget {
     GeoPriorType priorType,
     bool clearLocationPrior,
   ) onReanalyzeWithLocation;
+  final BatchIdController reviewController;
   final Future<BatchRecord> Function(BatchRecord record) onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record) onToggleRejected;
 
@@ -1346,6 +1417,7 @@ class _GroupedList extends StatelessWidget {
                       onDelete: onDeleteRecord,
                       onAttachLabeledVideo: onAttachLabeledVideo,
                       onReanalyzeWithLocation: onReanalyzeWithLocation,
+                      reviewController: reviewController,
                       onToggleFavorite: onToggleFavorite,
                       onToggleRejected: onToggleRejected,
                       compareCandidates: items,
@@ -1379,7 +1451,11 @@ class _LifeListView extends StatelessWidget {
             '${e.scientificName}\n首次 ${e.firstSeen} · 最近 ${e.lastSeen}',
           ),
           isThreeLine: true,
-          trailing: Text('${e.count}×\n${(e.bestConfidence * 100).toStringAsFixed(0)}%'),
+          trailing: Text(
+            e.bestConfidence == 0
+                ? '${e.count}×'
+                : '${e.count}×\n${(e.bestConfidence * 100).toStringAsFixed(0)}%',
+          ),
         );
       },
     );
@@ -1396,6 +1472,7 @@ class RecordTile extends ConsumerWidget {
     this.initialPriorType = GeoPriorType.spatiotemporal,
     this.initialWeek,
     this.onReanalyzeWithLocation,
+    this.reviewController,
     this.onToggleFavorite,
     this.onToggleRejected,
     this.onDelete,
@@ -1418,6 +1495,7 @@ class RecordTile extends ConsumerWidget {
     GeoPriorType priorType,
     bool clearLocationPrior,
   )? onReanalyzeWithLocation;
+  final BatchIdController? reviewController;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleFavorite;
   final Future<BatchRecord> Function(BatchRecord record)? onToggleRejected;
   final Future<bool> Function(BatchRecord record)? onDelete;
@@ -1438,6 +1516,10 @@ class RecordTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
+    final l = AppLocalizations.of(context);
+    final showReviewStatus = record.kind == BatchMediaKind.photo &&
+        (record.reviewStatus != PhotoReviewStatus.pending ||
+            record.hasUncertainPhotoCandidate(threshold));
     final reason = record.unidentifiedReason(threshold);
     final top = record.displayHit(threshold);
     final kindIcon = switch (record.kind) {
@@ -1469,11 +1551,16 @@ class RecordTile extends ConsumerWidget {
         ),
         subtitle: Text(
           [
+            if (showReviewStatus && l != null) reviewLabel(l, record.reviewStatus),
             record.sourceName,
+            if (record.hasTimedVideoHits)
+              top?.seenAtMs != null
+                  ? AppLocalizations.of(context)!.batchVisualCandidate
+                  : AppLocalizations.of(context)!.batchAudioCandidate,
             if (reason != null && top != null)
               '低置信度候选：${top.displayName} ${(top.confidence * 100).toStringAsFixed(1)}%',
             if (reason == null && top != null) top.scientificName,
-            if (reason == null && top != null)
+            if (reason == null && top != null && !top.isManual)
               '置信度 ${(top.confidence * 100).toStringAsFixed(1)}%',
             if (q != null) '画质 ${q.toStringAsFixed(0)}',
             if (record.kind == BatchMediaKind.photo &&
@@ -1504,6 +1591,7 @@ class RecordTile extends ConsumerWidget {
                       initialPriorType: initialPriorType,
                       initialWeek: initialWeek,
                       onReanalyzeWithLocation: onReanalyzeWithLocation,
+                      reviewController: reviewController,
                       onToggleFavorite: onToggleFavorite,
                       onToggleRejected: onToggleRejected,
                       onDelete: onDelete,
@@ -1517,6 +1605,8 @@ class RecordTile extends ConsumerWidget {
             : Text(
                 reason != null
                     ? '未识别'
+                    : top.isManual
+                    ? AppLocalizations.of(context)!.detectionSourceManual
                     : '${(top.confidence * 100).toStringAsFixed(0)}%',
                 style: theme.textTheme.titleMedium,
               ),

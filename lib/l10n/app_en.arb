@@ -5745,5 +5745,234 @@
   "detectionLabelStyleSubtitle": "Choose how species names are drawn on photo and live camera results",
   "detectionLabelStyleRegular": "Regular",
   "detectionLabelStyleEndfield": "Big Text",
-  "detectionLabelStyleToggleTooltip": "Switch label style"
+  "detectionLabelStyleToggleTooltip": "Switch label style",
+  "cameraTapHint": "Tap a bird to follow it. Hold Save to review the last 3 seconds.",
+  "@cameraTapHint": {
+    "description": "Short instruction over the camera preview."
+  },
+  "cameraSaveHint": "Tap to save a photo. Hold to review the last 3 seconds.",
+  "@cameraSaveHint": {
+    "description": "Tooltip on the camera save icon."
+  },
+  "cameraSearching": "Looking for the selected bird…",
+  "@cameraSearching": {
+    "description": "Shown while checking a tapped location."
+  },
+  "cameraTarget": "Tracking the selected bird",
+  "@cameraTarget": {
+    "description": "The detector matched the selected bird in this frame."
+  },
+  "cameraReduced": "Reduced analysis rate",
+  "@cameraReduced": {
+    "description": "Power saving or elevated device temperature."
+  },
+  "cameraCooling": "Analysis paused while the device cools",
+  "@cameraCooling": {
+    "description": "The preview continues during a thermal pause."
+  },
+  "cameraNoFrames": "No recent previews. Try again in a moment.",
+  "@cameraNoFrames": {
+    "description": "No cached preview is available for review."
+  },
+  "cameraActionFailed": "Camera operation failed ({error})",
+  "@cameraActionFailed": {
+    "description": "Error when reviewing or saving a sighting.",
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "cameraSaved": "Saved · {species}",
+  "@cameraSaved": {
+    "description": "Confirmation after saving a sighting locally.",
+    "placeholders": {
+      "species": {
+        "type": "String"
+      }
+    }
+  },
+  "cameraRewind": "Last 3 seconds · Preview quality",
+  "@cameraRewind": {
+    "description": "Title above a strip of recent low-resolution camera frames."
+  },
+  "cameraBestFrame": "Suggested frame",
+  "@cameraBestFrame": {
+    "description": "Highlight a frame chosen for sharpness, exposure, and framing."
+  },
+  "cameraStats": "Show or hide analysis statistics",
+  "@cameraStats": {
+    "description": "Toggle live timings in the camera summary."
+  },
+  "batchScanTitle": "How should this batch be analyzed?",
+  "@batchScanTitle": {
+    "description": "Choose one scan method for long recordings and videos in this import."
+  },
+  "batchScanQuick": "Quick scan",
+  "@batchScanQuick": {
+    "description": "Short title of the lower power sampling option."
+  },
+  "batchScanQuickHint": "Samples up to 40 audio windows and 15 video frames across the file. Brief events may be missed.",
+  "@batchScanQuickHint": {
+    "description": "Description of the quick scan."
+  },
+  "batchScanDetailed": "Detailed scan",
+  "@batchScanDetailed": {
+    "description": "Short title of the more thorough sampling option."
+  },
+  "batchScanDetailedHint": "Scans all audio with a one-second step and samples one video frame per second. Uses more time and battery.",
+  "@batchScanDetailedHint": {
+    "description": "Description of the detailed scan. This is not frame-by-frame labeling."
+  },
+  "batchEvidenceHint": "Tap a time to review the clip. Times are approximate. A call may come from a different animal than the one in view.",
+  "@batchEvidenceHint": {
+    "description": "Video results distinguish independent audio and image predictions."
+  },
+  "batchVisualCandidate": "Visual candidate",
+  "@batchVisualCandidate": {
+    "description": "Source of a suggested species in a video, pending review."
+  },
+  "batchAudioCandidate": "Audio candidate",
+  "@batchAudioCandidate": {
+    "description": "Source of a suggested species in a video, pending review."
+  },
+  "batchVideoResults": "Video results",
+  "@batchVideoResults": {
+    "description": "Legacy video summary without reliable source information."
+  },
+  "batchAudioUnavailable": "No audio track available for analysis.",
+  "@batchAudioUnavailable": {
+    "description": "Missing or unreadable audio track on an imported video."
+  },
+  "batchVideoUnavailable": "No video frames available for analysis.",
+  "@batchVideoUnavailable": {
+    "description": "No visual samples could be extracted from an imported video."
+  },
+  "cameraAim": "Magnify",
+  "@cameraAim": {
+    "description": "Open the precision targeting loupe from the zoom control."
+  },
+  "cameraAimHint": "Tap the bird in this close-up to follow it.",
+  "@cameraAimHint": {
+    "description": "Short instruction above a frozen crop of the preview. Tapping starts tracking."
+  },
+  "cameraAimHold": "Hold a spot to magnify it.",
+  "@cameraAimHold": {
+    "description": "Hints at the long-press gesture on the camera preview."
+  },
+  "cameraSelectionFrame": "At target lock",
+  "@cameraSelectionFrame": {
+    "description": "Title of the frozen frame and species scores at the moment a target was acquired."
+  },
+  "cameraLocalSearch": "Local search",
+  "@cameraLocalSearch": {
+    "description": "Short label for the live camera analysis statistics when searching the selected region."
+  },
+  "reviewTitle": "Photo review",
+  "@reviewTitle": {
+    "description": "Entry and page title for reviewing species in saved photos."
+  },
+  "reviewPending": "Pending",
+  "@reviewPending": {
+    "description": "Photos waiting for identification review."
+  },
+  "reviewConfirmed": "Confirmed",
+  "@reviewConfirmed": {
+    "description": "Photos whose species have been confirmed by the observer."
+  },
+  "reviewSkipped": "Skipped",
+  "@reviewSkipped": {
+    "description": "Photos intentionally left undecided. They are still in the album."
+  },
+  "reviewAlbum": "My species",
+  "@reviewAlbum": {
+    "description": "Personal species gallery built from explicitly confirmed photos."
+  },
+  "reviewConfirmNext": "Confirm & next",
+  "@reviewConfirmNext": {
+    "description": "Confirms the current photo and moves to the next photo in the queue."
+  },
+  "reviewReturn": "Return to pending",
+  "@reviewReturn": {
+    "description": "Return a skipped or confirmed photo to pending without deleting any media."
+  },
+  "reviewHint": "Changes apply only to this album, leaving the original photo and Session intact.",
+  "@reviewHint": {
+    "description": "Reassurance in the album editor. A Session has a separate timeline and is not edited here."
+  },
+  "reviewFileMissing": "Photo unavailable",
+  "@reviewFileMissing": {
+    "description": "Shown in place of a missing photo in the local review gallery."
+  },
+  "reviewSaveFailed": "Could not save this review. Reopen the photo and try again.",
+  "@reviewSaveFailed": {
+    "description": "Unable to write the decision. Do not advance the queue."
+  },
+  "reviewPhotoCount": "Photos · {count}",
+  "@reviewPhotoCount": {
+    "description": "Number of photos in an album section or a species gallery.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewBox": "Bird {count}",
+  "@reviewBox": {
+    "description": "One-based label for a selectable detection box in the photo editor.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewNewSpecies": "New in my species · {name}",
+  "@reviewNewSpecies": {
+    "description": "Short notice after adding the first confirmed album photo of a species.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewEmpty": "No photos here yet.",
+  "@reviewEmpty": {
+    "description": "Empty review photo category."
+  },
+  "reviewAlbumHint": "Only species you confirm in photos appear here.",
+  "@reviewAlbumHint": {
+    "description": "Explains inclusion criteria for the personal species gallery."
+  },
+  "reviewCompare": "Compare candidates",
+  "@reviewCompare": {
+    "description": "Action to compare a close-up against offline species photos or earlier observations."
+  },
+  "reviewReference": "My confirmed photo",
+  "@reviewReference": {
+    "description": "Label on a previous user-confirmed reference image."
+  },
+  "reviewNoReference": "No local reference photo. You can download the offline field guide in Settings.",
+  "@reviewNoReference": {
+    "description": "No downloaded field guide or other matching confirmed photo. Never fetch a reference automatically."
+  },
+  "reviewWhole": "Full photo",
+  "@reviewWhole": {
+    "description": "Show the full frame rather than the selected crop."
+  },
+  "reviewCrop": "Close-up",
+  "@reviewCrop": {
+    "description": "Show a close-up of the currently active detection."
+  },
+  "reviewNote": "Field note",
+  "@reviewNote": {
+    "description": "Optional note saved on the local album record."
+  },
+  "reviewInclude": "Include this bird",
+  "@reviewInclude": {
+    "description": "Whether to include the active detection in the confirmed species list."
+  },
+  "reviewFilter": "Species, filename or note",
+  "@reviewFilter": {
+    "description": "Filter local photo review results by species, file name or field note."
+  }
 }

@@ -1081,7 +1081,7 @@ class SurveyController {
   ///     detections everywhere it's rendered or exported.
   ///   - Carries confidence 1.0 (manual entries are by definition certain
   ///     from the user's point of view).
-  ///   - Is timestamped to the moment the user confirms the entry.
+  ///   - Uses the photo capture time if supplied or the confirmation time.
   ///   - Carries the heard / seen [evidence] the user ticked in the picker,
   ///     or null when they ticked neither.
   ///   - Is tagged from [SurveyGpsTracker.lastPoint] when available, falling
@@ -1099,6 +1099,7 @@ class SurveyController {
     bool userSpecified = false,
     double confidence = 1.0,
     String? photoPath,
+    DateTime? capturedAt,
   }) async {
     if (_session == null) return null;
     final gpsPoint = _gpsTracker?.lastPoint;
@@ -1106,7 +1107,7 @@ class SurveyController {
       scientificName: scientificName,
       commonName: commonName,
       confidence: confidence.clamp(0.0, 1.0).toDouble(),
-      timestamp: DateTime.now(),
+      timestamp: capturedAt ?? DateTime.now(),
       source: userSpecified
           ? DetectionSource.userSpecified
           : DetectionSource.manual,

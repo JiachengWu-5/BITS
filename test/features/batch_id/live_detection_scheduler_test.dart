@@ -95,8 +95,41 @@ void main() {
       // Heavy frame applies thermal duty-cycle cooldown.
       expect(
         s.nextMinInterval(lastFrameMs: 1000, motionDetected: true),
-        const Duration(milliseconds: 350),
+        const Duration(milliseconds: 1350),
       );
+    });
+
+    test('a heavy frame always gets idle time, even with motion', () {
+      final scheduler = LiveDetectionScheduler();
+      for (final ms in [160, 220, 500, 1500, 3000]) {
+        final interval = scheduler.nextMinInterval(
+          lastFrameMs: ms.toDouble(),
+          motionDetected: true,
+        );
+        expect(
+          interval.inMilliseconds - ms,
+          greaterThanOrEqualTo((ms * 0.35).floor().clamp(0, 600)),
+        );
+      }
+    });
+
+    test('battery saver and heat throttle live inference and skip extras', () {
+      final scheduler = LiveDetectionScheduler();
+      for (final power in [CameraPowerState.reduced, CameraPowerState.hot]) {
+        expect(power.allowExtras, isFalse);
+        expect(
+          scheduler
+              .nextMinInterval(
+                lastFrameMs: 100,
+                motionDetected: true,
+                power: power,
+              )
+              .inMilliseconds,
+          power == CameraPowerState.reduced ? 500 : 1000,
+        );
+      }
+      expect(CameraPowerState.paused.canAnalyze, isFalse);
+      expect(CameraPowerState.normal.allowExtras, isTrue);
     });
 
     test('reuses stationary high-confidence classifications up to maxReuseFrames', () {

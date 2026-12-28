@@ -9,6 +9,7 @@ import '../../shared/utils/app_icons.dart';
 import '../../shared/widgets/map_source_picker.dart';
 import '../../shared/widgets/open_street_map_tile_layer.dart';
 import 'batch_detail_screen.dart';
+import 'batch_id_controller.dart';
 import 'batch_record.dart';
 
 /// Interactive personal birding footprint map plotting GPS-tagged batch records.
@@ -16,10 +17,12 @@ import 'batch_record.dart';
 class BatchFootprintMapScreen extends ConsumerStatefulWidget {
   const BatchFootprintMapScreen({
     super.key,
+    this.reviewController,
     required this.records,
     required this.threshold,
   });
 
+  final BatchIdController? reviewController;
   final List<BatchRecord> records;
   final double threshold;
 
@@ -43,7 +46,7 @@ class _BatchFootprintMapScreenState
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final mapSource = ref.watch(mapTileSourceProvider);
-    final located = widget.records
+    final located = (widget.reviewController?.store?.records ?? widget.records)
         .where((r) => r.latitude != null && r.longitude != null)
         .toList();
     final uniqueSpecies = <String>{
@@ -101,14 +104,18 @@ class _BatchFootprintMapScreenState
           width: 44,
           height: 44,
           child: GestureDetector(
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => BatchDetailScreen(
-                  record: r,
-                  threshold: widget.threshold,
+            onTap: () async {
+              await Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => BatchDetailScreen(
+                    record: r,
+                    threshold: widget.threshold,
+                    reviewController: widget.reviewController,
+                  ),
                 ),
-              ),
-            ),
+              );
+              if (mounted && widget.reviewController != null) setState(() {});
+            },
             child: Tooltip(
               message:
                   r.displayHit(widget.threshold)?.displayName ?? r.sourceName,

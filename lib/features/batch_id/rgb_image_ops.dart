@@ -3,6 +3,9 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 
+/// A square patch in the rotated, unmirrored source frame.
+typedef RgbTile = ({int x, int y, int side});
+
 /// Tightly packed 8-bit RGB image buffer (`bytes.length == width * height * 3`).
 ///
 /// Avoids per-pixel `package:image` wrapper overhead on hot camera/inference

@@ -1,3 +1,4 @@
+import 'package:birdnet_live/features/batch_id/batch_id_controller.dart';
 import 'package:birdnet_live/features/batch_id/batch_record.dart';
 import 'package:birdnet_live/features/batch_id/in_session_photo_id_screen.dart';
 import 'package:birdnet_live/features/batch_id/osea_image_engine.dart';
@@ -48,6 +49,14 @@ void main() {
   });
 
   group('session_path_codec photoPath portability', () {
+    test('Windows photo paths round-trip with native separators', () {
+      const docs = r'C:\Field\Documents';
+      const file = r'C:\Field\Documents\recordings\session\photos\one.jpg';
+      final relative = toPortableAppFilePath(file, documentsPath: docs);
+      expect(relative, 'recordings/session/photos/one.jpg');
+      expect(resolveAppFilePath(relative, documentsPath: docs), file);
+    });
+
     test('rewrites photoPath to relative on save and resolves on load', () {
       const docs = '/var/mobile/Containers/Data/Application/NEW/Documents';
       final ts = DateTime.utc(2026, 12, 25, 10, 30, 0);
@@ -88,6 +97,102 @@ void main() {
   });
 
   group('InSessionPhotoIdHelper', () {
+    test(
+      'a checked alternate and manual addition survive the album round trip',
+      () {
+        const first = BatchSpeciesHit(
+          scientificName: 'A',
+          commonNameEn: 'A',
+          commonNameZh: '',
+          confidence: .9,
+        );
+        const chosen = BatchSpeciesHit(
+          scientificName: 'B',
+          commonNameEn: 'B',
+          commonNameZh: '',
+          confidence: .1,
+        );
+        const manual = InSessionPhotoHit(
+          scientificName: 'C',
+          commonName: 'C',
+          confidence: 1,
+          userSpecified: true,
+        );
+        const box = BatchDetection(
+          left: .2,
+          top: .2,
+          right: .4,
+          bottom: .4,
+          detectorScore: .9,
+          hits: [first, chosen],
+          rawHits: [first],
+          qualityScore: 82,
+        );
+        final review = InSessionPhotoIdHelper.confirmedSelection(
+          detections: [box, box, box],
+          checked: {0, 2},
+          choices: {0: 1, 2: 1},
+          manual: [manual, manual],
+        );
+        expect(review.hits.map((h) => h.scientificName), ['B', 'C']);
+        expect(box.bestHit, first);
+        expect(review.photo.detections, hasLength(2));
+        expect(review.photo.detections.first.qualityScore, 82);
+        expect(review.photo.detections.first.hits, [chosen, first]);
+        expect(review.photo.detections.first.rawHits, [first]);
+        final record = BatchIdController.recordFromImageResult(
+          review.photo,
+          confirmedSpecies: review.species,
+          id: '1',
+          sourceName: 'p.jpg',
+          sourcePath: 'p.jpg',
+          analyzedAt: DateTime.utc(2026, 12, 25),
+        );
+        final stored = BatchRecord.fromJson(
+          record.copyWith(isFavorite: true).toJson(),
+        );
+        expect(stored.isFavorite, isTrue);
+        expect(
+          stored.speciesForGrouping(.99).map((h) => h.scientificName),
+          unorderedEquals(['B', 'C']),
+        );
+        expect(
+          stored.topHits.singleWhere((h) => h.scientificName == 'C').isManual,
+          isTrue,
+        );
+        expect(stored.detections.first.bestHit!.scientificName, 'B');
+        expect(stored.detections.first.bestHit!.confidence, .1);
+      },
+    );
+
+    test('manual-only additions have no fake detector box or threshold', () {
+      final review = InSessionPhotoIdHelper.confirmedSelection(
+        detections: [],
+        checked: {4},
+        choices: const {},
+        manual: const [
+          InSessionPhotoHit(
+            scientificName: 'C',
+            commonName: 'C',
+            confidence: 1,
+          ),
+        ],
+      );
+      final record = BatchIdController.recordFromImageResult(
+        review.photo,
+        confirmedSpecies: review.species,
+        id: '2',
+        sourceName: 'p.jpg',
+        sourcePath: 'p.jpg',
+        analyzedAt: DateTime.utc(2026, 12, 25),
+      );
+      expect(record.detections, isEmpty);
+      expect(record.birdDetected, isFalse);
+      expect(record.isIdentified(1), isTrue);
+      expect(record.displayHit(1)!.scientificName, 'C');
+      expect(record.displayHit(1)!.isManual, isTrue);
+    });
+
     test('buildPhotoFileName produces sortable jpg filename', () {
       final stamp = DateTime(2026, 12, 25, 8, 5, 9, 42);
       expect(

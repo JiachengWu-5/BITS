@@ -2,6 +2,7 @@ package com.birdnet.birdnet_live
 
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
@@ -65,7 +66,15 @@ class NativeVideoPlayerChannel(
                     val posMs = (call.argument<Number>("positionMs")?.toInt() ?: 0)
                         .coerceIn(0, maxOf(0, h.durationMs))
                     h.completed = false
-                    h.player.seekTo(posMs)
+                    // A preceding sync frame can be many seconds before the
+                    // evidence. Keep the original fast seek for slider scrubbing.
+                    if (call.argument<Boolean>("review") == true &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ) {
+                        h.player.seekTo(posMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                    } else {
+                        h.player.seekTo(posMs)
+                    }
                     result.success(true)
                 }
                 "setVolume" -> withPlayer(call, result) { h ->

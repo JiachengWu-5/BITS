@@ -1,6 +1,8 @@
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:birdnet_live/features/batch_id/live_frame_preprocessor.dart';
+import 'package:birdnet_live/features/batch_id/rgb_image_ops.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Builds a 4x4 synthetic YUV420 frame with distinct quadrants:
@@ -34,6 +36,54 @@ bool _isWhite(List<int> p) => p[0] > 200 && p[1] > 200 && p[2] > 200;
 
 void main() {
   group('preprocessYuvFrame', () {
+    test('fused 2:1 conversion preserves RGB, detector input and luma', () {
+      final random = Random(88);
+      Uint8List bytes(int n) =>
+          Uint8List.fromList(List.generate(n, (_) => random.nextInt(256)));
+      for (final (width, height) in [(4, 4), (14, 10), (64, 36), (130, 98)]) {
+        final yStride = width + 6;
+        final uvStride = width + 4;
+        for (final (nv12, step) in [(false, 1), (false, 2), (true, 2)]) {
+          final planes = [
+            bytes(yStride * height),
+            bytes(uvStride * height ~/ 2),
+            if (!nv12) bytes(uvStride * height ~/ 2),
+          ];
+          for (final rotation in [0, 90, 180, 270]) {
+            YuvFrameInput input(int cap) => YuvFrameInput(
+              width: width,
+              height: height,
+              rotation: rotation,
+              detMaxSide: width ~/ 4,
+              uprightMaxSide: cap,
+              planes: planes,
+              bytesPerRow: [yStride, uvStride, if (!nv12) uvStride],
+              bytesPerPixel: [1, step, if (!nv12) step],
+            );
+            final before = preprocessYuvFrame(input(0));
+            final half = resizeRgbBilinear(
+              before.upright,
+              before.upright.width ~/ 2,
+              before.upright.height ~/ 2,
+            );
+            final actual = preprocessYuvFrame(input(width ~/ 2));
+            expect(actual.upright.bytes, orderedEquals(half.bytes));
+            expect(
+              actual.det.bytes,
+              orderedEquals(
+                resizeRgbBilinear(
+                  half,
+                  actual.det.width,
+                  actual.det.height,
+                ).bytes,
+              ),
+            );
+            expect(actual.lumaGrid, orderedEquals(before.lumaGrid));
+          }
+        }
+      }
+    });
+
     test('handles 3-plane planar YUV420 across all 4 rotations', () {
       final (y, u, v) = _buildQuadrantYuv4x4();
       YuvFrameInput make(int rot) => YuvFrameInput(

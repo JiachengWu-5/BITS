@@ -3,14 +3,19 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show DeviceOrientation, MethodChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../l10n/app_localizations.dart';
+import '../../shared/utils/app_icons.dart';
 import '../../shared/utils/uuid.dart';
+import '../../shared/widgets/content_width_constraint.dart';
 import '../history/services/share_file_params.dart';
 import '../../shared/providers/detection_label_style_provider.dart';
 import '../../shared/services/media_save_service.dart';
@@ -21,13 +26,19 @@ import 'batch_detail_screen.dart';
 import 'batch_id_controller.dart';
 import 'batch_record.dart';
 import 'batch_store.dart';
+import 'candidate_comparison.dart';
 import 'live_detection_scheduler.dart';
 import 'live_frame_preprocessor.dart';
 import 'live_recording_labeler.dart';
+import 'live_rewind.dart';
+import 'live_target.dart';
+import 'rgb_image_ops.dart';
 import 'osea_image_engine.dart';
 import 'phone_query.dart';
 import 'region_distribution.dart';
 import 'visual_geo_prior.dart';
+
+part 'live_camera_overlays.dart';
 
 /// Real-time camera identification: SSD primary + YOLOv10n fallback bird detection + OSEA classification on
 /// preview frames, throttled to a few inferences per second. Frames arriving
@@ -63,19 +74,34 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   String? _error;
   bool _initializing = true;
 
-  bool _busy = false;
+  final _clock = Stopwatch()..start();
+  final _rewind = LiveRewind();
+  static const _device = MethodChannel('com.birdnet/device_description');
+  static const _powerCheckInterval = Duration(seconds: 5);
+  Duration _nextPowerCheck = Duration.zero;
+  CameraPowerState _power = CameraPowerState.normal;
+  bool _powerCheckPending = false;
   bool _paused = false;
-  DateTime _lastStart = DateTime.fromMillisecondsSinceEpoch(0);
-  /// Target about 5 fps: start a new frame at most every 200 ms (frames that
-  /// arrive while one is being processed are dropped).
-  static const Duration minInterval = Duration(milliseconds: 200);
-  /// Adaptive minimum interval managed by [_scheduler] (slows on static empty
-  /// scenes and enforces a short thermal cooldown after heavy frames).
+  bool _reviewing = false;
+  bool _routeVisible = true;
+  Future<void>? _activeFrame;
+  Future<void>? _activeSave;
+  late final Future<void> _startup;
+  Future<void>? _regionLoad;
+  int _generation = 0;
+  LiveTarget? _target;
+  TargetSnapshot? _targetCrop;
+  bool _newTarget = false;
+  int? _lastRotation;
+  Duration? _lastStart;
+  static const minInterval = Duration(
+    milliseconds: LiveDetectionScheduler.baseIntervalMs,
+  );
   Duration _currentMinInterval = minInterval;
   Uint8List? _prevLumaGrid;
 
   /// Target longest side passed to the primary SSD detector on live frames.
-  static const int _liveDetectorMaxSide = 320;
+  static const int _liveDetectorMaxSide = LiveTarget.detectorSide;
   String _lastStage = '-';
   int _lastBoxes = 0;
 
@@ -84,6 +110,9 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   double _lastMs = 0;
   double _avgMs = 0;
   int _frames = 0;
+  double _avgIntervalMs = 0;
+  bool _showStats = true;
+  Timer? _messageTimer;
   bool _saving = false;
   String? _savedMessage;
 
@@ -119,11 +148,11 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_initRegion());
+      if (mounted) _regionLoad = _initRegion();
     });
     WidgetsBinding.instance.addObserver(this);
     _loadRecordChoice();
-    _setup();
+    _startup = _setup();
   }
 
   Future<void> _loadRecordChoice() async {
@@ -155,7 +184,9 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   Future<void> _setup() async {
     try {
       await _engine.load();
+      if (!mounted) return;
       _cameras = await availableCameras();
+      if (!mounted) return;
       if (_cameras.isEmpty) {
         throw Exception('没有可用的摄像头');
       }
@@ -204,8 +235,13 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       throw lastError ?? Exception('无法初始化摄像头');
     }
     final controller = initialized;
-    await controller.startImageStream(_onFrame);
-    await _loadZoomRange(controller);
+    try {
+      await controller.startImageStream(_onFrame);
+      await _loadZoomRange(controller);
+    } catch (_) {
+      await controller.dispose();
+      rethrow;
+    }
     if (!mounted) {
       await controller.dispose();
       return;
@@ -234,10 +270,12 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
-    if (details.pointerCount < 2) return;
-    final target =
-        (_zoomAtScaleStart * details.scale).clamp(_minZoom, _maxZoom).toDouble();
+    if (details.pointerCount < 2 || _saving || _reviewing) return;
+    final target = (_zoomAtScaleStart * details.scale)
+        .clamp(_minZoom, _maxZoom)
+        .toDouble();
     if ((target - _zoom).abs() < 0.01) return;
+    if (!_zoomApplying) _clearTracking(clearHistory: true);
     setState(() => _zoom = target);
     _pendingZoom = target;
     _applyPendingZoom();
@@ -288,7 +326,8 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
 
   Future<void> _startRecording() async {
     final c = _camera;
-    if (c == null || !c.value.isInitialized || _saving) return;
+    if (c == null || !c.value.isInitialized || _saving || _reviewing) return;
+    _rewind.clear();
     setState(() {
       _recordBusy = true;
       _savedMessage = null;
@@ -534,12 +573,12 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
                                   mimeType: 'video/mp4',
                                   subfolder: 'BITS',
                                 );
-                                if (!context.mounted) return;
+                                if (!mounted) return;
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(content: Text('已保存到 $saved')),
                                 );
                               } catch (e) {
-                                if (!context.mounted) return;
+                                if (!mounted) return;
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(content: Text('保存失败：$e')),
                                 );
@@ -563,25 +602,46 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   }
 
   Future<void> _switchCamera() async {
-    if (_cameras.length < 2 || _recording || _recordBusy) return;
+    if (_cameras.length < 2 ||
+        _recording ||
+        _recordBusy ||
+        _saving ||
+        _reviewing ||
+        _labeling) {
+      return;
+    }
+    await _replaceLens((_cameraIndex + 1) % _cameras.length);
+  }
+
+  /// Used both for explicit lens changes and for a failed stream restart.
+  Future<void> _replaceLens(int index, {double? restoreZoom}) async {
+    _clearTracking(clearHistory: true, resetLens: false);
+    _lastRotation = null;
+    _lastStart = null;
     final old = _camera;
     setState(() {
       _camera = null;
       _initializing = true;
-      _detections = const [];
-      _scheduler.reset();
-      _prevLumaGrid = null;
-      _currentMinInterval = minInterval;
+      _analyzedSize = null;
     });
-    if (old != null) {
-      try {
-        await old.stopImageStream();
-      } catch (_) {}
-      await old.dispose();
-    }
-    _cameraIndex = (_cameraIndex + 1) % _cameras.length;
     try {
+      if (old != null) {
+        if (old.value.isStreamingImages) {
+          try {
+            await old.stopImageStream();
+          } catch (_) {}
+        }
+        await old.dispose();
+      }
+      if (!mounted) return;
+      _cameraIndex = index;
       await _startCamera();
+      if (mounted && restoreZoom != null && restoreZoom != _zoom) {
+        final zoom = restoreZoom.clamp(_minZoom, _maxZoom).toDouble();
+        _pendingZoom = zoom;
+        setState(() => _zoom = zoom);
+        await _applyPendingZoom();
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -596,54 +656,351 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final c = _camera;
     if (c == null || !c.value.isInitialized) return;
-    if (state == AppLifecycleState.inactive) {
+    if (state != AppLifecycleState.resumed) {
+      if (_paused) return;
       _paused = true;
+      _clearTracking(clearHistory: true);
       if (_recording && !_recordBusy) {
         unawaited(_stopRecording());
       }
     } else if (state == AppLifecycleState.resumed) {
       _paused = false;
+      _nextPowerCheck = Duration.zero;
+      if (mounted) setState(() {});
     }
   }
 
-  void _onFrame(CameraImage frame) {
-    if (_busy || _paused || _saving || _labeling) return;
-    final now = DateTime.now();
-    if (now.difference(_lastStart) < _currentMinInterval) return;
-    _busy = true;
-    _lastStart = now;
-    _processFrame(frame).whenComplete(() => _busy = false);
+  bool get _mirrored =>
+      _camera?.description.lensDirection == CameraLensDirection.front;
+
+  DeviceOrientation _orientation(CameraValue value) =>
+      (value.isRecordingVideo ? value.recordingOrientation : null) ??
+      value.previewPauseOrientation ??
+      value.lockedCaptureOrientation ??
+      value.deviceOrientation;
+
+  void _clearTracking({bool clearHistory = false, bool resetLens = true}) {
+    _generation++;
+    if (_target != null && resetLens) unawaited(_setMetering(null));
+    _target = null;
+    _targetCrop = null;
+    _newTarget = false;
+    _detections = const [];
+    _scheduler.reset();
+    _prevLumaGrid = null;
+    _currentMinInterval = minInterval;
+    if (clearHistory) _rewind.clear();
+    if (_recordingLabeled && _recording && mounted) {
+      _logOverlay(const [], ref.read(detectionLabelStyleProvider));
+    }
   }
 
-  Future<void> _processFrame(CameraImage frame) async {
-    final sw = Stopwatch()..start();
+  Future<void> _setMetering(Offset? point) async {
+    final c = _camera;
+    if (c == null || !c.value.isInitialized) return;
+    final generation = _generation;
     try {
-      final rotation = _cameras[_cameraIndex].sensorOrientation;
+      if (c.value.focusPointSupported) await c.setFocusPoint(point);
+    } catch (e) {
+      debugPrint('[LiveCamera] focus unavailable: $e');
+    }
+    if (!mounted || generation != _generation) return;
+    try {
+      if (c.value.exposurePointSupported) await c.setExposurePoint(point);
+    } catch (e) {
+      debugPrint('[LiveCamera] exposure unavailable: $e');
+    }
+  }
+
+  Offset? _previewFraction(Offset local) {
+    final size = _previewKey.currentContext?.size;
+    if (size == null || size.isEmpty) return null;
+    return Offset(
+      (local.dx / size.width).clamp(0.0, 1.0),
+      (local.dy / size.height).clamp(0.0, 1.0),
+    );
+  }
+
+  void _selectTarget(TapUpDetails details) {
+    final tap = _previewFraction(details.localPosition);
+    if (tap != null) _track(tap);
+  }
+
+  void _track(Offset tap, {bool precise = false}) {
+    if (_paused || _saving || _reviewing || _zoomApplying || !_power.canAnalyze) return;
+    final target = LiveTarget.tap(
+      previewPoint(tap, mirror: _mirrored),
+      _detections,
+      precise: precise,
+    );
+    setState(() {
+      _clearTracking(resetLens: false);
+      _target = target;
+      _newTarget = true;
+      _savedMessage = null;
+    });
+    unawaited(_setMetering(tap));
+  }
+
+  /// Stop Android's native image analyzer while looking at a still. Merely
+  /// dropping frames in Dart leaves CameraX copying every YUV plane. Only
+  /// suspend the preview if a full-screen page will completely cover it.
+  Future<T?> _showStill<T>(
+    Future<T?> Function() show, {
+    bool fullScreen = false,
+  }) async {
+    final c = _camera;
+    if (c == null || !_canSave) return null;
+    final l = AppLocalizations.of(context)!;
+    final suspend = Platform.isAndroid && c.value.isStreamingImages &&
+        !c.value.isRecordingVideo;
+    var suspendedPreview = false;
+    bool current() => mounted && identical(_camera, c) && c.value.isInitialized;
+    setState(() => _reviewing = true);
+    try {
+      if (suspend) {
+        try {
+          await c.stopImageStream();
+          if (fullScreen && current() && !c.value.isPreviewPaused) {
+            await c.pausePreview();
+            suspendedPreview = c.value.isPreviewPaused;
+          }
+        } catch (e) {
+          // Keep the Dart guard in place on devices that cannot suspend.
+          debugPrint('[LiveCamera] cannot suspend image stream: $e');
+        }
+      }
+      if (!current() || _paused) return null;
+      return await show();
+    } catch (e) {
+      _notify(l.cameraActionFailed(e.toString()));
+      return null;
+    } finally {
+      if (suspend && current() && !c.value.isStreamingImages &&
+          !c.value.isRecordingVideo) {
+        try {
+          if (suspendedPreview) await c.resumePreview();
+          if (current()) await c.startImageStream(_onFrame);
+        } catch (e) {
+          if (current()) {
+            debugPrint('[LiveCamera] reopening after a stream error: $e');
+            await _replaceLens(_cameraIndex, restoreZoom: _zoom);
+          }
+        }
+      }
+      if (mounted) {
+        _scheduler.clearClassificationCache();
+        _prevLumaGrid = null;
+        // Time spent reading a still is not an interval between live frames.
+        _lastStart = null;
+        _nextPowerCheck = Duration.zero;
+        setState(() => _reviewing = false);
+      }
+    }
+  }
+
+  Future<void> _aim(Offset? tap) async {
+    if (tap == null || !_canSave || _zoomApplying) return;
+    final l = AppLocalizations.of(context)!;
+    final frame = _rewind.snapshot(_clock.elapsed).lastOrNull;
+    if (frame == null) {
+      _notify(l.cameraNoFrames);
+      return;
+    }
+    final generation = _generation;
+    final mirror = _mirrored;
+    final point = previewPoint(tap, mirror: mirror);
+    final window = FocusWindow.around(frame.rgb, point.dx, point.dy);
+    final selected = await _showStill<Offset>(() async {
+      final bytes = await compute(encodeFocusWindow, (frame.rgb, window));
+      if (!mounted || _paused || _generation != generation) return null;
+      return showDialog<Offset>(
+        context: context,
+        builder: (_) => PrecisionPicker(bytes: bytes, window: window, mirror: mirror),
+      );
+    });
+    if (mounted && selected != null && generation == _generation && !_paused) {
+      _track(previewPoint(selected, mirror: mirror), precise: true);
+    }
+  }
+
+  Future<void> _inspectTarget() async {
+    final snapshot = _targetCrop;
+    if (snapshot == null || !_canSave || snapshot.detection.hits.isEmpty) return;
+    final generation = _generation;
+    await _showStill<int>(() async {
+      final image = await compute(encodeRewindJpeg, snapshot.crop);
+      if (!mounted || _paused || _generation != generation) return null;
+      return CandidateComparison(
+        subject: Image.memory(image, fit: BoxFit.contain),
+        candidates: snapshot.detection.hits,
+        atLock: true,
+      ).open(context);
+    }, fullScreen: true);
+  }
+
+  Future<void> _checkPower() async {
+    _powerCheckPending = true;
+    try {
+      final state = await _device
+          .invokeMethod<String>('cameraPowerState')
+          .timeout(const Duration(milliseconds: 500));
+      final power = CameraPowerState.values.firstWhere(
+        (p) => p.name == state,
+        orElse: () => CameraPowerState.normal,
+      );
+      if (!mounted || _power == power) return;
+      setState(() {
+        _power = power;
+        if (!power.canAnalyze) _clearTracking(clearHistory: true);
+      });
+    } catch (e) {
+      debugPrint('[LiveCamera] power state unavailable: $e');
+    } finally {
+      _powerCheckPending = false;
+    }
+  }
+
+  Future<List<DetBox>> _detectTarget(RgbBuffer image) async {
+    final result = await _engine.detectRgb(
+      image,
+      detectorMaxSide: _liveDetectorMaxSide,
+    );
+    return result.boxes;
+  }
+
+  void _onFrame(CameraImage frame) {
+    final c = _camera;
+    if (!mounted ||
+        c == null ||
+        _paused ||
+        _saving ||
+        _labeling ||
+        _reviewing ||
+        _recordBusy ||
+        _zoomApplying ||
+        (!_routeVisible && !_recording)) {
+      return;
+    }
+    final now = _clock.elapsed;
+    if (Platform.isAndroid && !_powerCheckPending && now >= _nextPowerCheck) {
+      _nextPowerCheck = now + _powerCheckInterval;
+      unawaited(_checkPower());
+    }
+    // Avoid starting an expensive pass on stale thermal data after a dialog.
+    if (_activeFrame != null || _powerCheckPending || !_power.canAnalyze) {
+      return;
+    }
+    final last = _lastStart;
+    if (last != null &&
+        (now - last < _currentMinInterval ||
+            (now - last).inMilliseconds < _power.minStartIntervalMs)) {
+      return;
+    }
+    final rotation = Platform.isAndroid
+        ? liveFrameRotation(
+            c.description.sensorOrientation,
+            _orientation(c.value),
+            front: _mirrored,
+          )
+        : c.description.sensorOrientation;
+    if (_lastRotation != null && rotation != _lastRotation) {
+      setState(() => _clearTracking(clearHistory: true));
+    }
+    _lastRotation = rotation;
+    if (last != null) {
+      final intervalMs = (now - last).inMicroseconds / 1000;
+      _avgIntervalMs = _avgIntervalMs == 0
+          ? intervalMs
+          : 0.8 * _avgIntervalMs + 0.2 * intervalMs;
+    }
+    _lastStart = now;
+    _activeFrame = _processFrame(
+      frame,
+      rotation,
+      now,
+      DateTime.now(),
+      _generation,
+    ).whenComplete(() => _activeFrame = null);
+  }
+
+  Future<void> _processFrame(
+    CameraImage frame,
+    int rotation,
+    Duration time,
+    DateTime capturedAt,
+    int generation,
+  ) async {
+    final sw = Stopwatch()..start();
+    bool stale() => !mounted || generation != _generation || (_reviewing && !_recording);
+    try {
       // Single-pass YUV -> upright RGB (capped at 960px for fast AI even when
       // video records at 1080p) + detector downscale + luma motion grid.
+      final target = _target;
+      final initialLock = _newTarget;
+      // Small birds can disappear when a full sensor frame is downsampled.
+      // Retain only the precise search tile on subsequent frames, subject to
+      // the existing thermal policy and the detector input size limit.
+      TargetWindow? patchWindow;
+      if (target != null && target.precise && target.local &&
+          !initialLock && _power.allowExtras) {
+        final swap = rotation == 90 || rotation == 270;
+        final area = target.window(
+          swap ? frame.height : frame.width,
+          swap ? frame.width : frame.height,
+        );
+        if (area.tile.side <= LiveTarget.detectorSide) patchWindow = area;
+      }
       final pre = await _preprocessor.process(
         frame,
         rotation: rotation,
         detMaxSide: _liveDetectorMaxSide,
         uprightMaxSide: 960,
+        keepDetail: patchWindow != null ||
+            (initialLock && target?.misses == 0 && _power.allowExtras),
+        region: patchWindow?.tile,
       );
-      if (pre == null || !mounted) return;
+      if (pre == null || stale()) return;
 
       final mad = computeLumaMad(_prevLumaGrid, pre.lumaGrid);
       _prevLumaGrid = pre.lumaGrid;
       final motion = mad >= LiveDetectionScheduler.motionThresholdMad;
 
-      // Every frame: fast full-image SSD pass on the downscaled RGB frame (with bounded YOLOv10n fallback only when extra stages run).
-      var detResult = await _engine.detectRgb(
-        pre.upright,
-        detectorFrame: pre.det,
-        cascade: DetectionCascade.fullImageOnly,
-        detectorMaxSide: _liveDetectorMaxSide,
-      );
-      var boxes = detResult.boxes;
-      var stage = detResult.stage;
+      final detail = _power.allowExtras ? pre.detail : null;
+      final patch = patchWindow != null && detail != null
+          ? (window: patchWindow, image: detail)
+          : null;
+      final subjectFrame = patch == null ? detail ?? pre.upright : pre.upright;
+      LiveTarget? located;
+      List<DetBox> boxes;
+      String stage;
+      if (target != null) {
+        located = await target.locate(
+          subjectFrame,
+          _detectTarget,
+          fullPreview: pre.det,
+          nativePatch: patch,
+          retry:
+              _power.allowExtras &&
+              ((initialLock && target.misses == 0) ||
+                  (!initialLock && target.misses == 1)),
+        );
+        if (stale()) return;
+        boxes = [if (located?.box case final box?) box];
+        stage = located == null ? 'none' : 'p1_full';
+      } else {
+        final result = await _engine.detectRgb(
+          pre.upright,
+          detectorFrame: pre.det,
+          cascade: DetectionCascade.fullImageOnly,
+          detectorMaxSide: _liveDetectorMaxSide,
+        );
+        if (stale()) return;
+        boxes = result.boxes;
+        stage = result.stage;
+      }
 
-      if (boxes.isEmpty) {
+      if (target == null && boxes.isEmpty && _power.allowExtras) {
         // Stagger at most ONE extra stage (padded / 2x2 / 3x3) instead of
         // running all 14 fallback passes on every empty frame.
         final extraStage = _scheduler.pickExtraStageAfterFullMiss();
@@ -656,6 +1013,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
             cascade: extraStage,
             detectorMaxSide: _liveDetectorMaxSide,
           );
+          if (stale()) return;
           if (extra.boxes.isNotEmpty) {
             boxes = extra.boxes;
             stage = extra.stage;
@@ -677,14 +1035,16 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         allReused = part.toClassify.isEmpty && part.reused.isNotEmpty;
         final fresh = <BatchDetection>[];
         for (final box in part.toClassify) {
-          // Live mode runs single-gamma (1.0) classification without rawHits
-          // for ~3x lower CPU/heat; saving to batch still uses full 3-gamma.
+          // Spend the extra classification work once, on a deliberate tap.
+          final refine = initialLock && _power.allowExtras;
+          final sampleBox = patch?.window.sampleBox(box);
           final classified = await _engine.classifyBoxRgb(
-            pre.upright,
+            sampleBox == null ? subjectFrame : patch!.image,
             box,
-            gammas: const [1.0],
-            computeRawHits: false,
+            sampleBox: sampleBox,
+            gammas: refine ? OseaImageEngine.gammaValues : const [1.0],
           );
+          if (stale()) return;
           fresh.add(classified);
         }
         _scheduler.updateClassificationCache(
@@ -710,9 +1070,38 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         lastFrameMs: elapsedMs,
         motionDetected: motion,
         stableLocked: allReused,
+        power: _power,
       );
-      if (!mounted) return;
+      if (stale()) return;
+      if (!_recording && !_recordBusy && !_reviewing) {
+        _rewind.offer(
+          RewindFrame(
+            rgb: pre.upright,
+            time: time,
+            capturedAt: capturedAt,
+            detection: finalDetections.firstOrNull,
+            target: located ?? target,
+            selectionId: target == null ? null : generation,
+          ),
+        );
+      }
+      if (_power.allowExtras &&
+          initialLock &&
+          located != null &&
+          finalDetections.isNotEmpty) {
+        unawaited(
+          _prepareCloseUp(subjectFrame, finalDetections.first, generation),
+        );
+      }
       setState(() {
+        if (target != null) {
+          _target = located ?? target.missed();
+          if (located != null) _newTarget = false;
+          if (_target == null) {
+            _clearTracking(resetLens: false);
+            unawaited(_setMetering(null));
+          }
+        }
         _detections = finalDetections;
         _analyzedSize = Size(
           pre.upright.width.toDouble(),
@@ -727,46 +1116,143 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       _logOverlay(finalDetections, ref.read(detectionLabelStyleProvider));
     } catch (e) {
       debugPrint('[LiveCamera] frame failed: $e');
+      if (!stale()) {
+        _currentMinInterval = _scheduler.nextMinInterval(
+          lastFrameMs: sw.elapsedMicroseconds / 1000,
+          motionDetected: false,
+          power: _power,
+        );
+      }
     }
   }
 
-  Future<void> _saveSighting() async {
-    final c = _camera;
-    if (c == null || _saving) return;
+  Future<void> _prepareCloseUp(
+    RgbBuffer image,
+    BatchDetection detection,
+    int generation,
+  ) async {
+    try {
+      final crop = await compute(prepareTarget, (image, detection));
+      if (mounted && generation == _generation) {
+        setState(() => _targetCrop = crop);
+      }
+    } catch (e) {
+      debugPrint('[LiveCamera] thumbnail unavailable: $e');
+    }
+  }
+
+  bool get _canSave =>
+      _camera != null &&
+      !_saving &&
+      !_recording &&
+      !_recordBusy &&
+      !_reviewing &&
+      !_labeling &&
+      !_paused &&
+      _power.canAnalyze;
+
+  void _notify(String message) {
+    if (!mounted) return;
+    _messageTimer?.cancel();
+    setState(() => _savedMessage = message);
+    _messageTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && _savedMessage == message) {
+        setState(() => _savedMessage = null);
+      }
+    });
+  }
+
+  Future<void> _reviewFrames() async {
+    if (!_canSave) return;
+    final l10n = AppLocalizations.of(context)!;
+    final now = _clock.elapsed;
+    final frames = _rewind.snapshot(now);
+    if (frames.isEmpty) {
+      _notify(l10n.cameraNoFrames);
+      return;
+    }
+    final generation = _generation;
+    final index = await _showStill<int>(() async {
+      final review = await compute(prepareRewind, frames);
+      if (!mounted || _paused || generation != _generation) return null;
+      return showDialog<int>(
+        context: context,
+        builder: (_) => RewindPicker(review: review, frames: frames, now: now),
+      );
+    });
+    if (mounted && index != null && !_paused && generation == _generation) {
+      _saveSighting(replay: frames[index]);
+    }
+  }
+
+  void _saveSighting({RewindFrame? replay}) {
+    if (!_canSave) return;
+    _activeSave = _writeSighting(
+      _camera!,
+      replay,
+    ).whenComplete(() => _activeSave = null);
+  }
+
+  Future<void> _writeSighting(CameraController c, RewindFrame? replay) async {
+    final l10n = AppLocalizations.of(context)!;
+    final threshold = widget.threshold;
+    final target = replay == null ? _target : replay.target;
+    final aspect = replay == null
+        ? _analyzedSize?.aspectRatio
+        : replay.rgb.width / replay.rgb.height;
     setState(() {
       _saving = true;
       _savedMessage = null;
     });
     try {
-      final shot = await c.takePicture();
-      final bytes = await shot.readAsBytes();
-      final result = await _engine.identify(bytes);
+      final stamp = replay?.capturedAt ?? DateTime.now();
+      final bytes = replay == null
+          ? await (await c.takePicture()).readAsBytes()
+          : await compute(encodeRewindJpeg, replay.rgb);
+      // Capture immediately, then serialize access to the native model.
+      await _activeFrame;
+      final result = await _engine.identify(
+        bytes,
+        locateSubject: target == null
+            ? null
+            : (image) async {
+                final selection = aspect == null
+                    ? target
+                    : target.forPhoto(aspect, image.width / image.height);
+                final confirmed = await selection.locate(
+                  image,
+                  _detectTarget,
+                  retry: true,
+                );
+                return confirmed?.box;
+              },
+      );
       final dir = await getApplicationDocumentsDirectory();
       final outDir = Directory('${dir.path}/live_sightings');
       await outDir.create(recursive: true);
-      final stamp = DateTime.now();
+      final id = generateUuidV4();
       final name =
-          'live_${stamp.year}${_two(stamp.month)}${_two(stamp.day)}_${_two(stamp.hour)}${_two(stamp.minute)}${_two(stamp.second)}.jpg';
+          'live_${stamp.year}${_two(stamp.month)}${_two(stamp.day)}_${_two(stamp.hour)}${_two(stamp.minute)}${_two(stamp.second)}_$id.jpg';
       final path = '${outDir.path}/$name';
       await File(path).writeAsBytes(bytes, flush: true);
       final record = BatchIdController.recordFromImageResult(
         result,
-        id: generateUuidV4(),
+        id: id,
         sourcePath: path,
         sourceName: name,
-        analyzedAt: stamp,
+        analyzedAt: DateTime.now(),
         captureTime: stamp,
       );
       final store = await BatchStore.open();
       await store.addAll([record]);
-      final reason = record.unidentifiedReason(widget.threshold);
-      final hit = record.displayHit(widget.threshold);
-      final msg = reason == null
-          ? '已保存：${hit?.displayName ?? ''}'
-          : '已保存到未识别（${reason.labelZh}）';
-      if (mounted) setState(() => _savedMessage = msg);
+      final hit = record.displayHit(threshold);
+      final label = hit?.displayName ?? l10n.sessionUnknownSpecies;
+      _notify([
+        l10n.cameraSaved(label),
+        if (record.hasUncertainPhotoCandidate(threshold)) l10n.reviewPending,
+      ].join(' · '));
     } catch (e) {
-      if (mounted) setState(() => _savedMessage = '保存失败：$e');
+      _notify(l10n.cameraActionFailed(e.toString()));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -803,7 +1289,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       }
       _engine.allowedClasses = null;
       _engine.classPriorBonuses = null;
-      _scheduler.clearClassificationCache();
+      _clearTracking(clearHistory: true);
       return;
     }
     double? lat;
@@ -818,6 +1304,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
     if (!mounted) return;
     if (allow == true) {
       final queried = await queryPhoneTimeAndLocation();
+      if (!mounted) return;
       priorTime = queried.queriedAt;
       if (mode == RegionFilterMode.manual) {
         lat = widget.manualLat;
@@ -829,6 +1316,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         label = '当前位置';
         if (lat == null || lng == null) {
           final prefs = await SharedPreferences.getInstance();
+          if (!mounted) return;
           final useGps = prefs.getBool('use_gps') ?? true;
           if (!useGps) {
             lat = prefs.getDouble('manual_latitude');
@@ -847,7 +1335,7 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       });
       _engine.allowedClasses = null;
       _engine.classPriorBonuses = null;
-      _scheduler.clearClassificationCache();
+      _clearTracking(clearHistory: true);
       return;
     }
     if (lat == null || lng == null) {
@@ -870,21 +1358,32 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
       );
       _engine.allowedClasses = null;
       _engine.classPriorBonuses = bonuses;
-      _scheduler.clearClassificationCache();
+      if (!mounted) return;
+      _clearTracking(clearHistory: true);
       final count = bonuses?.length ?? 0;
       if (mounted) {
         setState(() {
-          _regionLabel = count > 0
-              ? '时空：' + label + '（' + count.toString() + '种）'
-              : '时空：' + label;
+          _regionLabel = count > 0 ? '时空：$label（$count种）' : '时空：$label';
         });
       }
     } catch (e) {
-      debugPrint('[LiveCamera] region load failed: ' + e.toString());
+      debugPrint('[LiveCamera] region load failed: $e');
       _engine.allowedClasses = null;
       _engine.classPriorBonuses = null;
     }
   }
+
+  Future<void> _disposeAnalysis() async {
+    // Never release native sessions while a frame or a saved still uses them.
+    await _startup;
+    await _regionLoad;
+    await _activeFrame;
+    await _activeSave;
+    await _preprocessor.dispose();
+    await _geoPrior.dispose();
+    await _engine.dispose();
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -905,47 +1404,79 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
         c.stopImageStream().catchError((_) {}).whenComplete(c.dispose);
       }
     }
-    unawaited(_preprocessor.dispose());
-    unawaited(_geoPrior.dispose());
-    _engine.dispose();
+    _messageTimer?.cancel();
+    _generation++;
+    _rewind.clear();
+    unawaited(_disposeAnalysis());
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    _routeVisible = ModalRoute.isCurrentOf(context) ?? true;
     ref.listen<DetectionLabelStyle>(detectionLabelStyleProvider, (prev, next) {
       if (prev != next) _logOverlay(_detections, next);
     });
     final c = _camera;
+    final l10n = AppLocalizations.of(context)!;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
-        title: Text('实时取景 · ' + _regionLabel),
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        leadingWidth: 48,
+        titleSpacing: 0,
+        title: Tooltip(
+          message: '${l10n.liveCameraMode} · $_regionLabel',
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.25,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l10n.liveCameraMode,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 16),
+                ),
+                Text(
+                  _regionLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+        ),
         actions: [
           IconButton(
-            tooltip: '保存到批量记录',
-            onPressed: (_saving || _recording || _recordBusy || _labeling)
-                ? null
-                : _saveSighting,
-            icon: _saving
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
+            tooltip: l10n.cameraSaveHint,
+            onPressed: _canSave ? () => _saveSighting() : null,
+            onLongPress: _canSave ? _reviewFrames : null,
+            icon: _saving || _reviewing
+                ? const SizedBox.square(
+                    dimension: 18,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.save_alt),
+                : const Icon(AppIcons.saveAlt),
           ),
           IconButton(
             tooltip: '录制的视频',
             onPressed: _recording || _labeling ? null : _showRecordings,
-            icon: const Icon(Icons.video_library_outlined),
+            icon: const Icon(AppIcons.videoLibrary),
           ),
-          const DetectionLabelStyleToggleButton(onDark: true),
+          DetectionLabelStyleToggleButton(
+            onDark: true,
+            compact: MediaQuery.sizeOf(context).width < 460,
+          ),
           if (_cameras.length > 1)
             IconButton(
               tooltip: '切换摄像头',
-              onPressed: _switchCamera,
-              icon: const Icon(Icons.cameraswitch_outlined),
+              onPressed: _canSave ? _switchCamera : null,
+              icon: const Icon(AppIcons.cameraSwitch),
             ),
         ],
       ),
@@ -961,254 +1492,346 @@ class _LiveCameraScreenState extends ConsumerState<LiveCameraScreen>
               ),
             )
           : (_initializing || c == null || !c.value.isInitialized)
-              ? const Center(child: CircularProgressIndicator())
-              : _buildPreview(c),
+          ? const Center(child: CircularProgressIndicator())
+          : SafeArea(
+              top: false,
+              child: LayoutBuilder(
+                builder: (_, bounds) => _buildPreview(c, bounds),
+              ),
+            ),
     );
   }
 
-  Widget _buildPreview(CameraController c) {
-    // Preview size is in landscape sensor coordinates.
-    final preview = c.value.previewSize;
-    final portrait = MediaQuery.of(context).orientation == Orientation.portrait;
-    final aspect = preview == null
-        ? c.value.aspectRatio
-        : (portrait
-            ? preview.height / preview.width
-            : preview.width / preview.height);
-    // No confidence cutoff: every detected box is shown with its top-3.
-    final summary = _detections.isEmpty
-        ? '未检测到鸟'
-        : _detections.map((d) {
-            final top3 = d.hits
-                .take(3)
-                .map((h) =>
-                    '${h.displayName} ${(h.confidence * 100).toStringAsFixed(0)}%')
-                .join(' / ');
-            return top3.isEmpty ? '鸟' : top3;
-          }).join('\n');
-    final fps = _avgMs > 0 ? 1000.0 / _avgMs : 0.0;
-    // The compact "保存到批量记录" button sits to the right of the centred
-    // record button, vertically centred on it, in both portrait and landscape.
+  Widget _buildPreview(CameraController c, BoxConstraints bounds) {
+    final l10n = AppLocalizations.of(context)!;
+    final orientation = _orientation(c.value);
+    final landscape =
+        orientation == DeviceOrientation.landscapeLeft ||
+        orientation == DeviceOrientation.landscapeRight;
+    final aspect = landscape ? c.value.aspectRatio : 1 / c.value.aspectRatio;
+    final sideSpace = (bounds.maxWidth - bounds.maxHeight * aspect) / 2;
+    final sidePanel = landscape && sideSpace >= 148 && bounds.maxHeight >= 190;
+    final selected = _target;
+    final marker = selected == null
+        ? null
+        : previewPoint(selected.point, mirror: _mirrored);
+    final fps = _avgIntervalMs > 0 ? 1000 / _avgIntervalMs : 0.0;
+    final hit = _detections.firstOrNull?.bestHit;
+    final summary = _detections
+        .map(
+          (d) => d.hits
+              .take(3)
+              .map((h) => '${h.displayName} ${(h.confidence * 100).round()}%')
+              .join(' / '),
+        )
+        .join('\n');
+    final display = _mirrored
+        ? _detections
+              .map(
+                (d) => BatchDetection(
+                  left: 1 - d.right,
+                  top: d.top,
+                  right: 1 - d.left,
+                  bottom: d.bottom,
+                  detectorScore: d.detectorScore,
+                  hits: d.hits,
+                ),
+              )
+              .toList()
+        : _detections;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onScaleStart: _onScaleStart,
       onScaleUpdate: _onScaleUpdate,
       child: Stack(
-      fit: StackFit.expand,
-      children: [
-        Center(
-          child: AspectRatio(
-            aspectRatio: aspect,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                CameraPreview(c),
-                CustomPaint(
-                  key: _previewKey,
-                  painter: DetectionBoxPainter(
-                    detections: _detections,
-                    threshold: 0.0,
-                    style: ref.watch(detectionLabelStyleProvider),
-                    strokeWidth: 3.0,
-                    fontSize: 21.0,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        Positioned(
-          left: 12,
-          right: 12,
-          top: 12,
-          child: GestureDetector(
-            onTap: _detections.isEmpty || _detections.first.bestHit == null
-                ? null
-                : () {
-                    final hit = _detections.first.bestHit!;
-                    SpeciesInfoOverlay.show(
-                      context,
-                      ref,
-                      scientificName: hit.scientificName,
-                      commonName: hit.displayName,
-                    );
-                  },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: Colors.black54,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                '$summary\n'
-                '本帧 ${_lastMs.toStringAsFixed(0)} ms · 平均 ${_avgMs.toStringAsFixed(0)} ms'
-                ' · 约 ${fps.toStringAsFixed(1)} 帧/秒\n'
-                '检测阶段：${_stageLabel(_lastStage)} · 框 $_lastBoxes'
-                '${_analyzedSize == null ? '' : ' · ${_analyzedSize!.width.toInt()}×${_analyzedSize!.height.toInt()}'}'
-                '${_detections.isEmpty ? '' : '\n点击查看图鉴详情'}',
-                style: const TextStyle(color: Colors.white),
-              ),
-            ),
-          ),
-        ),
-        // Zoom indicator.
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: 112,
-          child: Center(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              decoration: BoxDecoration(
-                color: Colors.black54,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Text(
-                '${_zoom.toStringAsFixed(1)}×',
-                style: const TextStyle(color: Colors.white, fontSize: 16),
-              ),
-            ),
-          ),
-        ),
-        // Recording indicator.
-        if (_recording)
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            child: IgnorePointer(
-              child: Container(
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.redAccent, width: 4),
-                ),
-              ),
-            ),
-          ),
-        if (_recording)
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 150,
-            child: Center(
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: Colors.red.shade700,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: AspectRatio(
+              aspectRatio: aspect,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: _selectTarget,
+                onLongPressStart: _canSave
+                    ? (d) => _aim(_previewFraction(d.localPosition))
+                    : null,
+                child: Stack(
+                  fit: StackFit.expand,
                   children: [
-                    const Icon(Icons.fiber_manual_record,
-                        color: Colors.white, size: 16),
-                    const SizedBox(width: 6),
-                    Text(
-                      '录制中 ${_recordElapsed()}${_recordingLabeled ? ' · 带框和标签' : ''}  再按方块按钮停止',
-                      style: const TextStyle(
-                          color: Colors.white, fontWeight: FontWeight.bold),
+                    CameraPreview(c),
+                    CustomPaint(
+                      key: _previewKey,
+                      painter: DetectionBoxPainter(
+                        detections: display,
+                        threshold: 0.0,
+                        style: ref.watch(detectionLabelStyleProvider),
+                        strokeWidth: 3.0,
+                        fontSize: 21.0,
+                      ),
                     ),
+                    if (marker != null && _detections.isEmpty)
+                      IgnorePointer(
+                        child: Align(
+                          alignment: Alignment(
+                            marker.dx * 2 - 1,
+                            marker.dy * 2 - 1,
+                          ),
+                          child: Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(color: Colors.amber, width: 2),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
             ),
           ),
-        // Record / stop button, bottom centre like the phone camera.
-        // ("保存到批量记录" was moved to the top-right AppBar so it never covers the preview.)
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: 20,
-          child: Center(
-            child: Semantics(
-              button: true,
-              label: _recording ? '停止录制' : '开始录制',
-              child: GestureDetector(
-                onTap: _recordBusy ? null : _toggleRecording,
-                child: Container(
-                  width: 76,
-                  height: 76,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white, width: 4),
-                    color: Colors.black26,
+          Positioned(
+            left: 10,
+            right: sidePanel ? null : 10,
+            width: sidePanel ? sideSpace - 20 : null,
+            top: 8,
+            child: LiveCameraReadout(
+              sidePanel: sidePanel,
+              maxHeight: sidePanel
+                  ? bounds.maxHeight - 110
+                  : bounds.maxHeight * 0.42,
+              thumbnail: selected != null && hit != null ? _targetCrop?.thumbnail : null,
+              onCompare: _canSave ? _inspectTarget : null,
+              tracking: selected != null,
+              status: [
+                if (selected != null)
+                  hit == null ? l10n.cameraSearching : l10n.cameraTarget,
+                if (selected != null && hit != null && hit.confidence < widget.threshold)
+                  l10n.reviewPending,
+                if (!_power.canAnalyze)
+                  l10n.cameraCooling
+                else if (!_power.allowExtras)
+                  l10n.cameraReduced,
+              ].join(' · '),
+              summary: summary.isEmpty && selected == null && _power.canAnalyze
+                  ? [l10n.cameraTapHint, if (_canSave) l10n.cameraAimHold].join(' ')
+                  : summary,
+              stats: _showStats && _power.canAnalyze
+                  ? '${_lastMs.round()} ms · Ø ${_avgMs.round()} ms · '
+                        '${fps.toStringAsFixed(1)} fps\n'
+                        '${selected?.local == true && hit != null ? l10n.cameraLocalSearch : _stageLabel(_lastStage)} × $_lastBoxes'
+                        '${_analyzedSize == null ? '' : ' · ${_analyzedSize!.width.toInt()}×${_analyzedSize!.height.toInt()}'}'
+                  : null,
+              onDetails: hit == null
+                  ? null
+                  : () => SpeciesInfoOverlay.show(
+                      context,
+                      ref,
+                      scientificName: hit.scientificName,
+                      commonName: hit.displayName,
+                    ),
+              onAction: () => setState(() {
+                if (selected != null) {
+                  _clearTracking();
+                } else {
+                  _showStats = !_showStats;
+                }
+              }),
+            ),
+          ),
+          // The zoom control opens a local magnifier without changing the lens.
+          Positioned(
+            left: sidePanel ? null : 0,
+            right: sidePanel ? 12 : 0,
+            width: sidePanel ? 88 : null,
+            bottom: 104,
+            child: Center(
+              child: Tooltip(
+                message: l10n.cameraAim,
+                child: TextButton(
+                  onPressed: _canSave
+                      ? () => _aim(selected == null ? const Offset(.5, .5) : marker)
+                      : null,
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    disabledForegroundColor: Colors.white70,
+                    backgroundColor: Colors.black54,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    minimumSize: const Size(60, 40),
                   ),
-                  child: Center(
-                    child: _recordBusy
-                        ? const SizedBox(
-                            width: 28,
-                            height: 28,
-                            child: CircularProgressIndicator(
-                                strokeWidth: 3, color: Colors.white),
-                          )
-                        : AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
-                            width: _recording ? 32 : 60,
-                            height: _recording ? 32 : 60,
-                            decoration: BoxDecoration(
-                              color: Colors.red,
-                              borderRadius:
-                                  BorderRadius.circular(_recording ? 6 : 30),
-                            ),
-                          ),
-                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    if (_canSave) ...[
+                      const Icon(AppIcons.zoomIn, size: 18),
+                      const SizedBox(width: 4),
+                    ],
+                    Flexible(child: Text('${_zoom.toStringAsFixed(1)}×',
+                        maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  ]),
                 ),
               ),
             ),
           ),
-        ),
-        // Recording choice, bottom left, level with the record button.
-        Positioned(
-          left: 8,
-          bottom: 30,
-          child: _RecordChoiceSelector(
-            labeled: _recording ? _recordingLabeled : _recordLabeled,
-            enabled: !_recording && !_recordBusy && !_labeling,
-            onChanged: _setRecordChoice,
-          ),
-        ),
-        if (_labeling)
-          Positioned.fill(
-            child: ColoredBox(
-              color: Colors.black54,
+          // Recording indicator.
+          if (_recording)
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: Colors.redAccent, width: 4),
+                  ),
+                ),
+              ),
+            ),
+          if (_recording)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: sidePanel ? 6 : 150,
               child: Center(
                 child: Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 32),
-                  padding: const EdgeInsets.all(20),
-                  decoration: BoxDecoration(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(12),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
                   ),
-                  child: Column(
+                  decoration: BoxDecoration(
+                    color: Colors.red.shade700,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Text('正在把框和标签写入视频…',
-                          style: TextStyle(color: Colors.white, fontSize: 16)),
-                      const SizedBox(height: 14),
-                      LinearProgressIndicator(value: _labelProgress),
-                      const SizedBox(height: 8),
-                      Text('${(_labelProgress * 100).toStringAsFixed(0)}%',
-                          style: const TextStyle(color: Colors.white)),
+                      const Icon(
+                        Icons.fiber_manual_record,
+                        color: Colors.white,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '录制中 ${_recordElapsed()}${_recordingLabeled ? ' · 带框和标签' : ''}  再按方块按钮停止',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
               ),
             ),
-          ),
-        if (_savedMessage != null)
+          // Use the free right margin on wide screens.
+          // ("保存到批量记录" was moved to the top-right AppBar so it never covers the preview.)
           Positioned(
-            left: 12,
-            right: 12,
-            bottom: 190,
-            child: Container(
-              padding: const EdgeInsets.all(10),
-              color: Colors.black54,
-              child: Text(_savedMessage!,
-                  style: const TextStyle(color: Colors.white),
-                  textAlign: TextAlign.center),
+            left: sidePanel ? null : 0,
+            right: sidePanel ? 12 : 0,
+            width: sidePanel ? 88 : null,
+            bottom: 20,
+            child: Center(
+              child: Semantics(
+                button: true,
+                label: _recording ? '停止录制' : '开始录制',
+                child: GestureDetector(
+                  onTap: _recordBusy || _saving || _reviewing
+                      ? null
+                      : _toggleRecording,
+                  child: Container(
+                    width: 76,
+                    height: 76,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white, width: 4),
+                      color: Colors.black26,
+                    ),
+                    child: Center(
+                      child: _recordBusy
+                          ? const SizedBox(
+                              width: 28,
+                              height: 28,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 3,
+                                color: Colors.white,
+                              ),
+                            )
+                          : AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              width: _recording ? 32 : 60,
+                              height: _recording ? 32 : 60,
+                              decoration: BoxDecoration(
+                                color: Colors.red,
+                                borderRadius: BorderRadius.circular(
+                                  _recording ? 6 : 30,
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
-      ],
+          // Recording choice, bottom left, level with the record button.
+          Positioned(
+            left: 8,
+            bottom: 30,
+            child: _RecordChoiceSelector(
+              labeled: _recording ? _recordingLabeled : _recordLabeled,
+              enabled: !_recording && !_recordBusy && !_labeling,
+              onChanged: _setRecordChoice,
+            ),
+          ),
+          if (_labeling)
+            Positioned.fill(
+              child: ColoredBox(
+                color: Colors.black54,
+                child: Center(
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 32),
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text(
+                          '正在把框和标签写入视频…',
+                          style: TextStyle(color: Colors.white, fontSize: 16),
+                        ),
+                        const SizedBox(height: 14),
+                        LinearProgressIndicator(value: _labelProgress),
+                        const SizedBox(height: 8),
+                        Text(
+                          '${(_labelProgress * 100).toStringAsFixed(0)}%',
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_savedMessage != null)
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: sidePanel ? 52 : 190,
+              child: Container(
+                padding: const EdgeInsets.all(10),
+                color: Colors.black54,
+                child: Text(
+                  _savedMessage!,
+                  style: const TextStyle(color: Colors.white),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

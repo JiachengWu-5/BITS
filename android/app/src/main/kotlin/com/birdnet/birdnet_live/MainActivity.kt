@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
@@ -155,6 +156,19 @@ class MainActivity: FlutterActivity() {
                     "os" to "Android",
                     "version" to Build.VERSION.RELEASE,
                 ))
+            } else if (call.method == "cameraPowerState") {
+                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    power.currentThermalStatus
+                } else {
+                    PowerManager.THERMAL_STATUS_NONE
+                }
+                result.success(when {
+                    thermal >= PowerManager.THERMAL_STATUS_CRITICAL -> "paused"
+                    thermal >= PowerManager.THERMAL_STATUS_SEVERE -> "hot"
+                    thermal >= PowerManager.THERMAL_STATUS_MODERATE || power.isPowerSaveMode -> "reduced"
+                    else -> "normal"
+                })
             } else {
                 result.notImplemented()
             }

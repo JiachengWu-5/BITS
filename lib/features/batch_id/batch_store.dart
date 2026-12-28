@@ -22,57 +22,127 @@ class BatchStore {
     return openFile(File('${dir.path}/batch_id_records.json'));
   }
 
-  /// Opens a [BatchStore] backed by an explicit [file] (used by tests).
+  // Camera, session photos and batch imports open separate views of the
+  // same album. Serialize updates and refresh stale views before writing.
+  static Future<void> _pending = Future.value();
+  static int _revision = 0;
+  int _loadedRevision = -1;
+
   static Future<BatchStore> openFile(File file) async {
     final store = BatchStore._(file);
-    if (await file.exists()) {
-      try {
-        store._records.addAll(BatchRecord.decodeList(await file.readAsString()));
-      } catch (_) {}
+    await _pending;
+    final revision = _revision;
+    try {
+      store._records.addAll(await store._read());
+      store._loadedRevision = revision;
+    } catch (_) {
+      // A failed read is never a valid empty snapshot. Retry before writing.
     }
     return store;
   }
 
-  Future<void> _persist() async {
-    await _file.writeAsString(BatchRecord.encodeList(_records));
+  Future<List<BatchRecord>> _read() async {
+    if (!await _file.exists()) return [];
+    return BatchRecord.decodeList(await _file.readAsString());
   }
 
-  Future<void> addAll(Iterable<BatchRecord> records) async {
-    _records.addAll(records);
-    await _persist();
+  Future<void> _update(bool Function(List<BatchRecord>) change) {
+    final write = _pending.then((_) async {
+      final next = _loadedRevision == _revision
+          ? List<BatchRecord>.of(_records)
+          : await _read();
+      if (change(next)) {
+        // Only replace the album after all bytes have reached the temporary file.
+        final temp = File('${_file.path}.writing');
+        await temp.writeAsString(BatchRecord.encodeList(next), flush: true);
+        await temp.rename(_file.path);
+        _revision++;
+      }
+      _records
+        ..clear()
+        ..addAll(next);
+      _loadedRevision = _revision;
+    });
+    // Propagate errors to the caller without blocking later writes.
+    _pending = write.catchError((Object _) {});
+    return write;
   }
 
-  Future<void> replaceRecord(BatchRecord updated) async {
-    final idx = _records.indexWhere((r) => r.id == updated.id);
+  Future<void> addAll(Iterable<BatchRecord> records) {
+    final items = records.toList();
+    return _update((next) {
+      next.addAll(items);
+      return items.isNotEmpty;
+    });
+  }
+
+  Future<void> replaceRecord(BatchRecord updated) => _update((next) {
+    final idx = next.indexWhere((r) => r.id == updated.id);
     if (idx >= 0) {
-      _records[idx] = updated;
+      next[idx] = updated;
     } else {
-      _records.add(updated);
+      next.add(updated);
     }
-    await _persist();
+    return true;
+  });
+
+  /// Apply an edit to the latest snapshot and never recreate a deleted photo.
+  Future<BatchRecord> updateExisting(
+    String id,
+    BatchRecord Function(BatchRecord current) edit,
+  ) async {
+    late BatchRecord updated;
+    await _update((next) {
+      final i = next.indexWhere((r) => r.id == id);
+      if (i == -1) throw StateError('The album record is no longer available');
+      updated = edit(next[i]);
+      if (updated.id != id) throw StateError('Changed record identity');
+      next[i] = updated;
+      return true;
+    });
+    return updated;
   }
 
-  /// Removes every record whose [BatchRecord.id] is in [ids] and persists if
-  /// anything changed. Returns the number of removed records.
+  /// Reject a stale review if another editor changed the boxes or decision.
+  /// Separate edits to the favorite and reject flags are preserved.
+  Future<BatchRecord> reviewPhoto(BatchRecord source, PhotoReview decision) =>
+      updateExisting(source.id, (current) {
+        if (current.kind != BatchMediaKind.photo ||
+            current.analyzedAt != source.analyzedAt ||
+            current.sourcePath != source.sourcePath ||
+            jsonEncode(current.review) != jsonEncode(source.review)) {
+          throw StateError('Photo changed during review');
+        }
+        final updated = current.copyWith(review: decision);
+        if (decision.status == PhotoReviewStatus.confirmed &&
+            (!updated.photoConfirmed ||
+             decision.names.length != current.sourceDetections.length ||
+             updated.detections.length != decision.names.nonNulls.length)) {
+          throw StateError('A selected species is no longer available');
+        }
+        return updated;
+      });
+
+  /// Removes only the selected IDs, even when another screen added records.
   Future<int> removeByIds(Iterable<String> ids) async {
     final target = ids.toSet();
     if (target.isEmpty) return 0;
-    final before = _records.length;
-    _records.removeWhere((r) => target.contains(r.id));
-    final removed = before - _records.length;
-    if (removed > 0) {
-      await _persist();
-    }
+    var removed = 0;
+    await _update((next) {
+      final before = next.length;
+      next.removeWhere((r) => target.contains(r.id));
+      removed = before - next.length;
+      return removed > 0;
+    });
     return removed;
   }
 
-  /// Removes a single record by [id]. Returns `true` if a record was removed.
   Future<bool> removeById(String id) async => (await removeByIds([id])) > 0;
 
-  Future<void> clear() async {
-    _records.clear();
-    await _persist();
-  }
+  Future<void> clear() => _update((next) {
+    next.clear();
+    return true;
+  });
 
   /// Species groups at [threshold]; 未识别 records are excluded.
   /// A photo with several confident birds appears under each species.
@@ -122,7 +192,7 @@ class BatchStore {
             firstSeen: when,
             lastSeen: when,
             count: 1,
-            bestConfidence: top.confidence,
+            bestConfidence: top.isManual ? 0 : top.confidence,
           );
         } else {
           map[top.scientificName] = LifeListEntry(
@@ -133,11 +203,15 @@ class BatchStore {
             commonNameEn: existing.commonNameEn.isNotEmpty
                 ? existing.commonNameEn
                 : top.commonNameEn,
-            firstSeen:
-                when.isBefore(existing.firstSeen) ? when : existing.firstSeen,
-            lastSeen: when.isAfter(existing.lastSeen) ? when : existing.lastSeen,
+            firstSeen: when.isBefore(existing.firstSeen)
+                ? when
+                : existing.firstSeen,
+            lastSeen: when.isAfter(existing.lastSeen)
+                ? when
+                : existing.lastSeen,
             count: existing.count + 1,
-            bestConfidence: top.confidence > existing.bestConfidence
+            bestConfidence:
+                !top.isManual && top.confidence > existing.bestConfidence
                 ? top.confidence
                 : existing.bestConfidence,
           );
@@ -155,7 +229,9 @@ class BatchStore {
       'id,kind,source_name,scientific_name,common_name_zh,common_name_en,'
       'confidence,status,unidentified_reason,boxes,detector_score,'
       'capture_time,analyzed_at,latitude,longitude,'
-      'region_filter,region_label,region_lat,region_lng,region_species_count,error',
+      'region_filter,region_label,region_lat,region_lng,region_species_count,error,'
+      'scan,seen_species_time_ms_confidence,heard_species_time_ms_confidence,'
+      'video_candidate_source,photo_review,confirmed_species',
     );
     for (final r in _records) {
       final identified = r.isIdentified(threshold);
@@ -173,29 +249,57 @@ class BatchStore {
         return v;
       }
 
-      buf.writeln([
-        esc(r.id),
-        esc(r.kind.name),
-        esc(r.sourceName),
-        esc(top?.scientificName),
-        esc(top?.commonNameZh),
-        esc(top?.commonNameEn),
-        top?.confidence.toStringAsFixed(4) ?? '',
-        identified ? '已识别' : '未识别',
-        esc(reason?.labelZh),
-        esc(boxes),
-        r.detectorScore?.toStringAsFixed(4) ?? '',
-        esc(r.captureTime?.toIso8601String()),
-        esc(r.analyzedAt.toIso8601String()),
-        r.latitude?.toString() ?? '',
-        r.longitude?.toString() ?? '',
-        r.regionFilterApplied ? 'on' : 'off',
-        esc(r.regionLabel),
-        r.regionLatitude?.toString() ?? '',
-        r.regionLongitude?.toString() ?? '',
-        r.regionSpeciesCount?.toString() ?? '',
-        esc(r.error),
-      ].join(','));
+      buf.writeln(
+        [
+          esc(r.id),
+          esc(r.kind.name),
+          esc(r.sourceName),
+          esc(top?.scientificName),
+          esc(top?.commonNameZh),
+          esc(top?.commonNameEn),
+          top == null || top.isManual ? '' : top.confidence.toStringAsFixed(4),
+          identified ? '已识别' : '未识别',
+          esc(reason?.labelZh),
+          esc(boxes),
+          r.detectorScore?.toStringAsFixed(4) ?? '',
+          esc(r.captureTime?.toIso8601String()),
+          esc(r.analyzedAt.toIso8601String()),
+          r.latitude?.toString() ?? '',
+          r.longitude?.toString() ?? '',
+          r.regionFilterApplied ? 'on' : 'off',
+          esc(r.regionLabel),
+          r.regionLatitude?.toString() ?? '',
+          r.regionLongitude?.toString() ?? '',
+          r.regionSpeciesCount?.toString() ?? '',
+          esc(r.error),
+          esc(r.scan?.name),
+          esc(
+            r.seen
+                .map(
+                  (h) =>
+                      '${h.scientificName} ${h.seenAtMs} ${h.confidence.toStringAsFixed(4)}',
+                )
+                .join(' | '),
+          ),
+          esc(
+            r.heard
+                .map(
+                  (h) =>
+                      '${h.scientificName} ${h.heardAtMs} ${h.confidence.toStringAsFixed(4)}',
+                )
+                .join(' | '),
+          ),
+          if (r.hasTimedVideoHits)
+            top?.seenAtMs != null ? 'visual' : 'audio'
+          else
+            '',
+          r.kind == BatchMediaKind.photo ? r.reviewStatus.name : '',
+          if (r.photoConfirmed)
+            esc(r.topHits.map((h) => h.scientificName).join(' | '))
+          else
+            '',
+        ].join(','),
+      );
     }
     return buf.toString();
   }

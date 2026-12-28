@@ -56,23 +56,30 @@ class DecodedVideoFramesResult {
 class VideoFrameExtractor {
   VideoFrameExtractor._();
 
-  static const MethodChannel _channel = MethodChannel('com.birdnet/video_frames');
+  static const MethodChannel _channel = MethodChannel(
+    'com.birdnet/video_frames',
+  );
 
-  static Future<List<String>> extractFrames({
+  static Future<List<TimedVideoFrame>> extractFrames({
     required String videoPath,
     required String outDir,
-    int intervalMs = 1000,
-    int maxFrames = 15,
+    required List<int> timesMs,
   }) async {
     if (!Platform.isAndroid) return const [];
     try {
-      final raw = await _channel.invokeListMethod<String>('extractFrames', {
+      final raw = await _channel.invokeListMethod<dynamic>('extractFrames', {
         'videoPath': videoPath,
         'outDir': outDir,
-        'intervalMs': intervalMs,
-        'maxFrames': maxFrames,
+        'timesMs': timesMs,
       });
-      return raw ?? const [];
+      return [
+        for (final frame in raw ?? const [])
+          if (frame case {
+            'path': final String path,
+            'timeUs': final int timeUs,
+          })
+            TimedVideoFrame(path: path, timeUs: timeUs),
+      ];
     } catch (e) {
       debugPrint('[VideoFrameExtractor] extract failed: $e');
       return const [];

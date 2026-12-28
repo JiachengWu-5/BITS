@@ -1,7 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -18,7 +18,9 @@ import '../inference/models/species.dart';
 import '../inference/post_processor.dart';
 import '../recording/audio_decoder.dart';
 import '../recording/native_audio_decoder.dart';
+import 'batch_audio_windows.dart';
 import 'batch_media_meta.dart';
+import 'batch_scan.dart';
 import 'batch_photo_location.dart';
 import 'batch_record.dart';
 import 'batch_store.dart';
@@ -71,6 +73,8 @@ class BatchIdController extends ChangeNotifier {
   OseaImageEngine? _osea;
   VisualGeoPrior? _geoPrior;
   bool _modelsReady = false;
+  Completer<void>? _analysis;
+  bool _disposed = false;
 
   /// Active region filter mode and prior type for batch identification.
   ///
@@ -82,14 +86,18 @@ class BatchIdController extends ChangeNotifier {
   GeoPriorType priorType = GeoPriorType.spatiotemporal;
   double? manualRegionLat;
   double? manualRegionLng;
+
   /// Optional explicit week-of-year (`1..48`). Null = auto from EXIF/current date.
   int? manualRegionWeek;
+
   /// Optional override from the app Location setting (followSettings mode).
   double? settingsLat;
   double? settingsLng;
+
   /// Phone location for this run, set only after the user allows the query.
   double? runLat;
   double? runLng;
+
   /// Phone time for this run, set only after the user allows the query.
   DateTime? runTime;
 
@@ -191,8 +199,41 @@ class BatchIdController extends ChangeNotifier {
     return out;
   }
 
-  Future<void> analyzePaths(List<String> paths) async {
-    await ensureStore();
+  Future<bool> _needsScanChoice(List<String> paths) async {
+    final seconds = _config!.inference.defaultWindowSeconds;
+    for (final path in paths) {
+      if (_disposed) break;
+      final lower = path.toLowerCase();
+      if (_isVideo(lower)) {
+        final video = await VideoFrameExtractor.getVideoInfo(path);
+        if (video == null || BatchScan.longVideo(video.durationMs)) return true;
+      } else if (_isAudio(lower)) {
+        try {
+          final audio = await AudioDecoder.canDecodeDart(path)
+              ? await AudioDecoder.inspectFile(path)
+              : await NativeAudioDecoder.inspectFile(path, p.extension(path));
+          if (BatchScan.longAudio(
+            audio.totalSamples,
+            audio.sampleRate,
+            seconds,
+          )) {
+            return true;
+          }
+        } catch (_) {
+          // An unreadable header should not prevent the regular file error.
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<void> analyzePaths(
+    List<String> paths, {
+    Future<BatchScan?> Function()? chooseScan,
+  }) async {
+    if (_analysis != null || _disposed) return;
+    _analysis = Completer<void>();
     phase = BatchIdPhase.loading;
     errorMessage = null;
     processed = 0;
@@ -201,18 +242,34 @@ class BatchIdController extends ChangeNotifier {
     lastRun.clear();
     notifyListeners();
     try {
+      await ensureStore();
+      if (_disposed) return;
       await _ensureModels();
+      if (_disposed) return;
+      var scan = BatchScan.quick;
+      if (chooseScan != null && await _needsScanChoice(paths)) {
+        if (_disposed) return;
+        final choice = await chooseScan();
+        if (choice == null) {
+          phase = BatchIdPhase.idle;
+          notifyListeners();
+          return;
+        }
+        scan = choice;
+      }
+      if (_disposed) return;
       phase = BatchIdPhase.running;
       notifyListeners();
       for (final path in paths) {
         currentName = p.basename(path);
         notifyListeners();
-        final record = await _analyzeOne(path);
+        final record = await _analyzeOne(path, scan: scan);
+        if (_disposed) break;
         lastRun.add(record);
         processed++;
         notifyListeners();
       }
-      await store!.addAll(lastRun);
+      if (lastRun.isNotEmpty) await store!.addAll(lastRun);
       phase = BatchIdPhase.done;
       currentName = null;
       notifyListeners();
@@ -221,9 +278,10 @@ class BatchIdController extends ChangeNotifier {
       phase = BatchIdPhase.error;
       errorMessage = e.toString();
       notifyListeners();
+    } finally {
+      _finishAnalysis();
     }
   }
-
 
   /// Resolves the location prior for one batch photo:
   /// - [forceNoPrior]: returns null (explicitly cleared by user).
@@ -233,13 +291,8 @@ class BatchIdController extends ChangeNotifier {
   /// - [regionMode] == [RegionFilterMode.manual] with manual lat/lng: user-entered location.
   /// - [runLat]/[runLng]: phone location after the user allowed this run's query.
   /// - Otherwise (no GPS and no manual/override/run location): returns null.
-  Future<
-      ({
-        double lat,
-        double lng,
-        String label,
-        Map<int, double>? bonuses,
-      })?> _resolveRegion({
+  Future<({double lat, double lng, String label, Map<int, double>? bonuses})?>
+  _resolveRegion({
     double? exifLat,
     double? exifLng,
     DateTime? captureTime,
@@ -284,9 +337,11 @@ class BatchIdController extends ChangeNotifier {
       priorType: effectiveType,
       weekOverride: effectiveWeekOverride,
     );
-    final typeLabel =
-        effectiveType == GeoPriorType.spatiotemporal ? '时空' : '地区';
-    final weekLabel = (effectiveType == GeoPriorType.spatiotemporal &&
+    final typeLabel = effectiveType == GeoPriorType.spatiotemporal
+        ? '时空'
+        : '地区';
+    final weekLabel =
+        (effectiveType == GeoPriorType.spatiotemporal &&
             effectiveWeekOverride != null &&
             effectiveWeekOverride >= 1 &&
             effectiveWeekOverride <= 48)
@@ -310,29 +365,47 @@ class BatchIdController extends ChangeNotifier {
     GeoPriorType? overridePriorType,
     bool clearLocationPrior = false,
   }) async {
-    await ensureStore();
-    await _ensureModels();
-    final updated = await _analyzeOne(
-      existing.sourcePath,
-      preserveId: existing.id,
-      overrideLat: clearLocationPrior ? null : overrideLat,
-      overrideLng: clearLocationPrior ? null : overrideLng,
-      overrideWeek: clearLocationPrior ? null : overrideWeek,
-      overridePriorType: overridePriorType,
-      forceNoPrior: clearLocationPrior,
-    );
-    await store!.replaceRecord(updated);
-    final runIdx = lastRun.indexWhere((r) => r.id == updated.id);
-    if (runIdx >= 0) {
-      lastRun[runIdx] = updated;
+    // A location edit can start from an older record during a long import.
+    // Serialize native inference and release only after the final call returns.
+    while (_analysis != null) {
+      await _analysis!.future;
     }
-    notifyListeners();
-    return updated;
+    if (_disposed) return existing;
+    _analysis = Completer<void>();
+    try {
+      await ensureStore();
+      if (_disposed) return existing;
+      await _ensureModels();
+      if (_disposed) return existing;
+      final result = await _analyzeOne(
+        existing.sourcePath,
+        preserveId: existing.id,
+        scan: existing.scan ?? BatchScan.quick,
+        overrideLat: clearLocationPrior ? null : overrideLat,
+        overrideLng: clearLocationPrior ? null : overrideLng,
+        overrideWeek: clearLocationPrior ? null : overrideWeek,
+        overridePriorType: overridePriorType,
+        forceNoPrior: clearLocationPrior,
+      );
+      if (_disposed) return existing;
+      if (result.error case final error?) throw StateError(error);
+      final updated = await store!.updateExisting(
+        existing.id,
+        (latest) => result.copyWith(previousReview: latest),
+      );
+      final runIdx = lastRun.indexWhere((r) => r.id == updated.id);
+      if (runIdx >= 0) lastRun[runIdx] = updated;
+      notifyListeners();
+      return updated;
+    } finally {
+      _finishAnalysis();
+    }
   }
 
   Future<BatchRecord> _analyzeOne(
     String path, {
     String? preserveId,
+    required BatchScan scan,
     double? overrideLat,
     double? overrideLng,
     int? overrideWeek,
@@ -387,6 +460,7 @@ class BatchIdController extends ChangeNotifier {
         final effectiveWeek = overrideWeek ?? manualRegionWeek;
         final audioRes = await _analyzeAudio(
           path,
+          scan: scan,
           overrideLat: overrideLat,
           overrideLng: overrideLng,
           overrideWeek: effectiveWeek,
@@ -400,6 +474,7 @@ class BatchIdController extends ChangeNotifier {
           kind: BatchMediaKind.audio,
           analyzedAt: now,
           topHits: audioRes.hits,
+          scan: scan,
           captureTime: meta.captureTime,
           latitude: meta.latitude,
           longitude: meta.longitude,
@@ -413,6 +488,7 @@ class BatchIdController extends ChangeNotifier {
       if (_isVideo(lower)) {
         return await _analyzeVideo(
           path,
+          scan: scan,
           id: id,
           name: name,
           now: now,
@@ -453,15 +529,18 @@ class BatchIdController extends ChangeNotifier {
   }
 
   Future<
-      ({
-        List<BatchSpeciesHit> hits,
-        bool applied,
-        double? lat,
-        double? lng,
-        String? label,
-        int? speciesCount,
-      })> _analyzeAudio(
+    ({
+      List<BatchSpeciesHit> hits,
+      bool applied,
+      double? lat,
+      double? lng,
+      String? label,
+      int? speciesCount,
+    })
+  >
+  _analyzeAudio(
     String path, {
+    required BatchScan scan,
     double? overrideLat,
     double? overrideLng,
     int? overrideWeek,
@@ -476,61 +555,75 @@ class BatchIdController extends ChangeNotifier {
     final threshold = config.inference.defaultConfidenceThreshold;
     final topK = config.inference.defaultTopK;
 
-    DecodedAudio decoded;
-    if (await AudioDecoder.canDecodeDart(path)) {
-      decoded = await AudioDecoder.decodeFile(path);
-    } else {
-      decoded = await NativeAudioDecoder.decodeFile(path);
-    }
-    decoded = decoded.resampleTo(targetRate);
-
-    final hop = targetRate;
     final best = <int, double>{};
-    final end = math.max(0, decoded.totalSamples - windowSamples);
+    final bestStart = <int, int>{};
     final pendingWindows = <Float32List>[];
-    var start = 0;
-    var windows = 0;
-    while (true) {
-      pendingWindows.add(decoded.readFloat32(start, windowSamples));
-      windows++;
-      if (pendingWindows.length >= _audioBatchSize || start >= end || windows >= 40) {
-        final outputs = await model.predictBatch(
-          pendingWindows,
-          windowSamples: windowSamples,
+    final starts = <int>[];
+    Future<void> flush() async {
+      if (pendingWindows.isEmpty) return;
+      final outputs = await model.predictBatch(
+        pendingWindows,
+        windowSamples: windowSamples,
+      );
+      if (outputs.length != starts.length) {
+        throw StateError('Audio output count does not match the input windows');
+      }
+      for (var i = 0; i < outputs.length; ++i) {
+        final dets = PostProcessor.process(
+          scores: outputs[i].predictions,
+          labels: _labels,
+          sensitivity: 1.0,
+          threshold: threshold,
+          topK: topK,
         );
-        pendingWindows.clear();
-        for (final out in outputs) {
-          final dets = PostProcessor.process(
-            scores: out.predictions,
-            labels: _labels,
-            sensitivity: 1.0,
-            threshold: threshold,
-            topK: topK,
-          );
-          for (final d in dets) {
-            final idx = d.species.index;
-            final prev = best[idx];
-            if (prev == null || d.confidence > prev) {
-              best[idx] = d.confidence;
-            }
+        for (final d in dets) {
+          final idx = d.species.index;
+          final prev = best[idx];
+          if (prev == null || d.confidence > prev) {
+            best[idx] = d.confidence;
+            bestStart[idx] = starts[i];
           }
         }
       }
-      if (start >= end || windows >= 40) break;
-      start += hop;
-      if (start > end) start = end;
+      pendingWindows.clear();
+      starts.clear();
+    }
+
+    final source = BatchAudioWindows(
+      rate: targetRate,
+      windowSeconds: windowSec,
+      scan: scan,
+    );
+    await for (final window in source.read(path)) {
+      if (_disposed) break;
+      starts.add(window.start);
+      pendingWindows.add(window.samples);
+      if (pendingWindows.length == _audioBatchSize) await flush();
+    }
+    if (!_disposed) await flush();
+    if (_disposed) {
+      return (
+        hits: <BatchSpeciesHit>[],
+        applied: false,
+        lat: null,
+        lng: null,
+        label: null,
+        speciesCount: null,
+      );
     }
 
     // Shared/override region & week prior: soft boost for expected birds.
     final effectiveType = overridePriorType ?? priorType;
-    final weekLabel = (effectiveType == GeoPriorType.spatiotemporal &&
+    final weekLabel =
+        (effectiveType == GeoPriorType.spatiotemporal &&
             overrideWeek != null &&
             overrideWeek >= 1 &&
             overrideWeek <= 48)
         ? '·第$overrideWeek周'
         : '';
-    final typeLabel =
-        effectiveType == GeoPriorType.spatiotemporal ? '时空' : '地区';
+    final typeLabel = effectiveType == GeoPriorType.spatiotemporal
+        ? '时空'
+        : '地区';
 
     Set<String>? regionNames;
     double? usedLat;
@@ -613,7 +706,7 @@ class BatchIdController extends ChangeNotifier {
         commonNameEn: sp.commonName,
         commonNameZh: _zhBySci[sp.scientificName] ?? '',
         confidence: e.value,
-        modelIndex: e.key,
+        heardAtMs: bestStart[e.key]! * 1000 ~/ targetRate,
         className: sp.className,
       );
     }).toList();
@@ -627,11 +720,10 @@ class BatchIdController extends ChangeNotifier {
     );
   }
 
-  /// Analyzes a video jointly: extracts periodic keyframes for OSEA visual
-  /// detection + runs BirdNET on the video's audio track (when present), then
-  /// merges visual and audio hits into one [BatchMediaKind.video] record.
+  /// Samples the image track in pages and records BirdNET results separately.
   Future<BatchRecord> _analyzeVideo(
     String path, {
+    required BatchScan scan,
     required String id,
     required String name,
     required DateTime now,
@@ -645,6 +737,9 @@ class BatchIdController extends ChangeNotifier {
     final tmp = await getTemporaryDirectory();
     final frameDir = Directory(p.join(tmp.path, 'batch_video_frames_$id'));
     final bestBySpecies = <String, BatchSpeciesHit>{};
+    final heard = <BatchSpeciesHit>[];
+    var audioUnavailable = false;
+    var videoUnavailable = true;
     List<BatchDetection> bestDetections = const [];
     double? bestDetScore;
     double? bestQuality;
@@ -662,37 +757,47 @@ class BatchIdController extends ChangeNotifier {
     );
 
     try {
-      final framePaths = await VideoFrameExtractor.extractFrames(
-        videoPath: path,
-        outDir: frameDir.path,
-        intervalMs: 1000,
-        maxFrames: 15,
-      );
+      final video = await VideoFrameExtractor.getVideoInfo(path);
       _osea!.allowedClasses = null;
       _osea!.classPriorBonuses = region?.bonuses;
       try {
-        for (final fp in framePaths) {
-          final bytes = await File(fp).readAsBytes();
-          final res = await _osea!.identify(bytes);
-          if (res.detected) {
-            anyBirdDetected = true;
-            for (final d in res.detections) {
-              final h = d.bestHit;
-              if (h != null) {
-                final prev = bestBySpecies[h.scientificName];
-                if (prev == null || h.confidence > prev.confidence) {
-                  bestBySpecies[h.scientificName] = h;
+        final pages = scan.videoPages(video?.durationMs ?? 0, fps: video?.fps);
+        for (final page in pages) {
+          if (_disposed) break;
+          final frames = await VideoFrameExtractor.extractFrames(
+            videoPath: path,
+            outDir: frameDir.path,
+            timesMs: page,
+          );
+          if (frames.isEmpty) break;
+          videoUnavailable = false;
+          for (final frame in frames) {
+            if (_disposed) break;
+            final bytes = await File(frame.path).readAsBytes();
+            if (_disposed) break;
+            final res = await _osea!.identify(bytes);
+            if (res.detected) {
+              anyBirdDetected = true;
+              for (final d in res.detections) {
+                final h = d.bestHit;
+                if (h != null) {
+                  final prev = bestBySpecies[h.scientificName];
+                  if (prev == null || h.confidence > prev.confidence) {
+                    bestBySpecies[h.scientificName] = h.seenAt(
+                      frame.timeUs ~/ 1000,
+                    );
+                  }
                 }
               }
+              final ds = res.bestDetectorScore ?? 0.0;
+              if (bestDetScore == null || ds > bestDetScore) {
+                bestDetScore = ds;
+                bestDetections = res.detections;
+                bestQuality = _maxQualityScore(res.detections);
+              }
+            } else {
+              anyBirdDetected ??= false;
             }
-            final ds = res.bestDetectorScore ?? 0.0;
-            if (bestDetScore == null || ds > bestDetScore) {
-              bestDetScore = ds;
-              bestDetections = res.detections;
-              bestQuality = _maxQualityScore(res.detections);
-            }
-          } else {
-            anyBirdDetected ??= false;
           }
         }
       } finally {
@@ -700,27 +805,25 @@ class BatchIdController extends ChangeNotifier {
         _osea!.classPriorBonuses = null;
       }
 
-      // Also analyze the video's audio track (best-effort; silent videos pass).
-      try {
-        final effectiveType = overridePriorType ?? priorType;
-        final effectiveWeek = overrideWeek ?? manualRegionWeek;
-        final audioRes = await _analyzeAudio(
-          path,
-          overrideLat: overrideLat,
-          overrideLng: overrideLng,
-          overrideWeek: effectiveWeek,
-          overridePriorType: effectiveType,
-          forceNoPrior: forceNoPrior,
-        );
-        for (final h in audioRes.hits) {
-          if (h.isNonBird) continue;
-          final prev = bestBySpecies[h.scientificName];
-          if (prev == null || h.confidence > prev.confidence) {
-            bestBySpecies[h.scientificName] = h;
-          }
+      // Keep sound and image scores independent, even for the same species.
+      if (!_disposed) {
+        try {
+          final effectiveType = overridePriorType ?? priorType;
+          final effectiveWeek = overrideWeek ?? manualRegionWeek;
+          final audioRes = await _analyzeAudio(
+            path,
+            scan: scan,
+            overrideLat: overrideLat,
+            overrideLng: overrideLng,
+            overrideWeek: effectiveWeek,
+            overridePriorType: effectiveType,
+            forceNoPrior: forceNoPrior,
+          );
+          heard.addAll(audioRes.hits.where((h) => !h.isNonBird));
+        } catch (e) {
+          audioUnavailable = true;
+          debugPrint('[BatchId] video audio track skipped: $e');
         }
-      } catch (e) {
-        debugPrint('[BatchId] video audio track skipped: $e');
       }
     } finally {
       try {
@@ -728,7 +831,7 @@ class BatchIdController extends ChangeNotifier {
       } catch (_) {}
     }
 
-    final mergedHits = bestBySpecies.values.toList()
+    final visual = bestBySpecies.values.toList()
       ..sort((a, b) => b.confidence.compareTo(a.confidence));
     return BatchRecord(
       id: id,
@@ -736,7 +839,10 @@ class BatchIdController extends ChangeNotifier {
       sourceName: name,
       kind: BatchMediaKind.video,
       analyzedAt: now,
-      topHits: mergedHits.take(8).toList(),
+      topHits: [...visual.take(8), ...heard],
+      scan: scan,
+      audioUnavailable: audioUnavailable,
+      videoUnavailable: videoUnavailable,
       captureTime: meta.captureTime,
       latitude: meta.latitude,
       longitude: meta.longitude,
@@ -761,32 +867,39 @@ class BatchIdController extends ChangeNotifier {
     return best;
   }
 
-  /// Toggles the user's favorite/keep flag and persists immediately.
-  Future<BatchRecord> toggleFavorite(BatchRecord record) async {
-    await ensureStore();
-    final updated = record.copyWith(
-      isFavorite: !record.isFavorite,
-      isRejected: !record.isFavorite ? false : record.isRejected,
-    );
-    await store!.replaceRecord(updated);
+  BatchRecord _publishPhotoEdit(BatchRecord updated) {
     final idx = lastRun.indexWhere((r) => r.id == updated.id);
     if (idx >= 0) lastRun[idx] = updated;
     notifyListeners();
     return updated;
   }
 
+  /// Commits one album review, independently of any associated Session.
+  Future<BatchRecord> reviewPhoto(BatchRecord record, PhotoReview decision) async {
+    await ensureStore();
+    return _publishPhotoEdit(await store!.reviewPhoto(record, decision));
+  }
+
+  /// Toggles the user's favorite/keep flag and persists immediately.
+  Future<BatchRecord> toggleFavorite(BatchRecord record) async {
+    await ensureStore();
+    return _publishPhotoEdit(await store!.updateExisting(
+      record.id, (latest) => latest.copyWith(
+        isFavorite: !latest.isFavorite,
+        isRejected: !latest.isFavorite ? false : latest.isRejected,
+      ),
+    ));
+  }
+
   /// Toggles the user's reject/trash flag and persists immediately.
   Future<BatchRecord> toggleRejected(BatchRecord record) async {
     await ensureStore();
-    final updated = record.copyWith(
-      isRejected: !record.isRejected,
-      isFavorite: !record.isRejected ? false : record.isFavorite,
-    );
-    await store!.replaceRecord(updated);
-    final idx = lastRun.indexWhere((r) => r.id == updated.id);
-    if (idx >= 0) lastRun[idx] = updated;
-    notifyListeners();
-    return updated;
+    return _publishPhotoEdit(await store!.updateExisting(
+      record.id, (latest) => latest.copyWith(
+        isRejected: !latest.isRejected,
+        isFavorite: !latest.isRejected ? false : latest.isFavorite,
+      ),
+    ));
   }
 
   /// Deletes the records with [ids] from [BatchStore] and [lastRun] without
@@ -804,8 +917,7 @@ class BatchIdController extends ChangeNotifier {
   }
 
   /// Deletes a single record by [id] from [BatchStore] and [lastRun].
-  Future<bool> deleteRecord(String id) async =>
-      (await deleteRecords([id])) > 0;
+  Future<bool> deleteRecord(String id) async => (await deleteRecords([id])) > 0;
 
   /// Persists the path of a rendered annotated video onto [record] and updates
   /// listeners immediately.
@@ -821,8 +933,10 @@ class BatchIdController extends ChangeNotifier {
     final updated = record.copyWith(
       labeledVideoPath: labeledVideoPath,
       labeledVideoStyle: style,
-      topHits: (topHits != null && topHits.isNotEmpty) ? topHits : null,
-      detections: (detections != null && detections.isNotEmpty) ? detections : null,
+      topHits: topHits == null ? null : record.relabeledHits(topHits),
+      detections: (detections != null && detections.isNotEmpty)
+          ? detections
+          : null,
       birdDetected: birdDetected,
     );
     await store!.replaceRecord(updated);
@@ -842,6 +956,7 @@ class BatchIdController extends ChangeNotifier {
     DateTime? captureTime,
     double? latitude,
     double? longitude,
+    List<BatchSpeciesHit>? confirmedSpecies,
     bool regionFilterApplied = false,
     double? regionLatitude,
     double? regionLongitude,
@@ -849,7 +964,9 @@ class BatchIdController extends ChangeNotifier {
     int? regionSpeciesCount,
   }) {
     List<BatchSpeciesHit> topHits;
-    if (result.detected) {
+    if (confirmedSpecies != null) {
+      topHits = confirmedSpecies;
+    } else if (result.detected) {
       // Headline = detection with the most confident classification.
       var best = result.detections.first;
       for (final d in result.detections) {
@@ -872,6 +989,7 @@ class BatchIdController extends ChangeNotifier {
       detectorScore: result.bestDetectorScore,
       detections: result.detections,
       birdDetected: result.detected,
+      photoConfirmed: confirmedSpecies != null,
       qualityScore: _maxQualityScore(result.detections),
       regionFilterApplied: regionFilterApplied,
       regionLatitude: regionLatitude,
@@ -906,11 +1024,27 @@ class BatchIdController extends ChangeNotifier {
   static bool _isVideo(String lower) =>
       lower.endsWith('.mp4') || lower.endsWith('.mov');
 
-  @override
-  void dispose() {
+  void _finishAnalysis() {
+    _analysis!.complete();
+    _analysis = null;
+    if (_disposed) _releaseModels();
+  }
+
+  void _releaseModels() {
     _audioModel?.dispose();
     _osea?.dispose();
     _geoPrior?.dispose();
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    if (_analysis == null) _releaseModels();
     super.dispose();
   }
 }
