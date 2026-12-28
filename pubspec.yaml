@@ -55,7 +55,7 @@ dependencies:
 
   # Export
   archive: ^4.0.2
-  crypto: ^3.0.3
+  crypto: ^3.0.8
 
   # Localization
   intl: any
